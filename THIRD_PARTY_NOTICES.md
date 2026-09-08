@@ -16,7 +16,10 @@ See `requirements.txt` for versions/ranges.
   - See upstream: https://github.com/Stuk/jszip
 
 ## Fonts
+- `assets/fonts/Bungee-Regular.ttf` (solid label lettering)
 - `assets/fonts/BungeeOutline-Regular.ttf`
 - `assets/fonts/bungee-outline-latin-400-normal.woff2`
 
-Ensure redistribution/use aligns with the original font license terms.
+The Bungee family is distributed under the SIL Open Font License 1.1.
+See `assets/fonts/OFL.txt` and the upstream project:
+https://github.com/djrrb/Bungee.

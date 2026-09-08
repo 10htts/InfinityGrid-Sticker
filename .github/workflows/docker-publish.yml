@@ -12,7 +12,13 @@ env:
   IMAGE_NAME: ghcr.io/${{ github.repository_owner }}/infinitygrid-sticker
 
 jobs:
+  validation:
+    uses: ./.github/workflows/validate.yml
+    permissions:
+      contents: read
+
   publish:
+    needs: validation
     runs-on: ubuntu-latest
     permissions:
       contents: read

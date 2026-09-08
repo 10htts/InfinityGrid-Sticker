@@ -3,6 +3,12 @@
 .gitattributes
 .editorconfig
 .claude
+.env
+.env.*
+!.env.example
+.venv
+venv
+.codex
 Screenshots
 README.md
 CONTRIBUTING.md

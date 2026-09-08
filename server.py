@@ -1,53 +1,99 @@
 import json
 import os
+import hashlib
+import logging
+import math
+import subprocess
+import sys
 import tempfile
+import time
 import zipfile
 import mimetypes
 import xml.etree.ElementTree as ET
+from contextlib import asynccontextmanager
+from dataclasses import asdict
 from pathlib import Path
+from typing import Literal
+from uuid import uuid4
+import anyio
 from fastapi import FastAPI, Request, HTTPException, Form, File, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
-from build123d import BuildPart, BuildSketch, import_svg, extrude, Compound, export_step, Color, Plane, add, Mesher
 import uvicorn
+from request_limits import RequestLimitSettings, RequestLimitsMiddleware
 
 PORT = int(os.environ.get("PORT", "3000"))
 HOST = os.environ.get("HOST", "0.0.0.0")
 BASE_DIR = Path(__file__).parent.resolve()
 ICONS_FOLDER = BASE_DIR / "Icons_SVG"
-TMP_DIR = Path(os.environ.get("TMPDIR", "/tmp"))
+MAX_SVG_BYTES = 2 * 1024 * 1024
+MAX_PENDING_EXPORTS = 8
+
+
+def _positive_timeout(name: str, default: float) -> float:
+    value = os.environ.get(name, str(default)).strip()
+    try:
+        parsed = float(value)
+    except ValueError:
+        raise ValueError(f"{name} must be a finite positive number") from None
+    if not math.isfinite(parsed) or parsed <= 0:
+        raise ValueError(f"{name} must be a finite positive number")
+    return parsed
+
+
+CAD_WORK_TIMEOUT_SECONDS = _positive_timeout("CAD_WORK_TIMEOUT_SECONDS", 75.0)
+CAD_REQUEST_TIMEOUT_SECONDS = _positive_timeout("CAD_REQUEST_TIMEOUT_SECONDS", 85.0)
+logger = logging.getLogger(__name__)
+
+
+class CADWorkerTimeout(TimeoutError):
+    """Raised when an isolated CAD process exceeds its work deadline."""
+
+
+class CADWorkerCrashed(RuntimeError):
+    """Raised when an isolated CAD process exits without a result."""
+
+
+class CADWorkerFailed(RuntimeError):
+    """Raised when a worker rejects geometry or cannot write its output."""
 
 # Ensure font files under /assets are served with correct MIME types.
 mimetypes.add_type("font/woff2", ".woff2")
 mimetypes.add_type("font/ttf", ".ttf")
 mimetypes.add_type("font/otf", ".otf")
 
-app = FastAPI(title="InfinityGrid Sticker Designer API")
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # Keep CAD operations serial: OpenCascade work is expensive and can retain
+    # substantial memory. Waiting exports must not occupy API worker threads.
+    app.state.export_limiter = anyio.CapacityLimiter(1)
+    app.state.export_slots = anyio.Semaphore(MAX_PENDING_EXPORTS)
+    yield
+
+
+app = FastAPI(title="InfinityGrid Sticker Designer API", lifespan=lifespan)
 THREEMF_CORE_NS = "http://schemas.microsoft.com/3dmanufacturing/core/2015/02"
 THREEMF_MATERIAL_NS = "http://schemas.microsoft.com/3dmanufacturing/material/2015/02"
+THREEMF_PRODUCTION_NS = "http://schemas.microsoft.com/3dmanufacturing/production/2015/06"
 BAMBU_NS = "http://schemas.bambulab.com/package/2021"
 
 @app.middleware("http")
-async def disable_icon_cache(request: Request, call_next):
+async def response_policy(request: Request, call_next):
+    if request.url.path in {"/api/export_step", "/api/export_3mf"}:
+        content_length = request.headers.get("content-length")
+        # Allow room for the multipart fields in addition to the SVG itself.
+        if content_length and content_length.isdigit() and int(content_length) > MAX_SVG_BYTES + 64 * 1024:
+            return JSONResponse(status_code=413, content={"detail": "SVG upload is too large (maximum 2 MB)."})
     response = await call_next(request)
-    if request.url.path.startswith("/icons/"):
-        response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
-        response.headers["Pragma"] = "no-cache"
-        response.headers["Expires"] = "0"
+    if request.url.path.startswith("/icons/") and response.status_code in {200, 304}:
+        # The frontend changes v whenever the icon catalog changes.
+        response.headers["Cache-Control"] = (
+            "public, max-age=86400, immutable" if request.query_params.get("v") else "no-cache"
+        )
+    elif request.url.path in {"/", "/api/icons"} or request.url.path.startswith(("/assets/js/", "/assets/css/")):
+        response.headers["Cache-Control"] = "no-cache"
     return response
-
-def _save_failed_svg_debug(filename: str, svg_content: str):
-    if not svg_content:
-        return
-    try:
-        TMP_DIR.mkdir(parents=True, exist_ok=True)
-        failed_path = TMP_DIR / filename
-        with open(failed_path, "w", encoding="utf-8") as f:
-            f.write(svg_content)
-        print(f"Saved failed SVG to {failed_path}")
-    except Exception as write_err:
-        print(f"Failed to save debug SVG '{filename}': {write_err}")
 
 def _set_shape_metadata(shape, *, label=None, material=None, color=None):
     if label is not None:
@@ -67,99 +113,13 @@ def _set_shape_metadata(shape, *, label=None, material=None, color=None):
             pass
 
 def _build_label_parts_from_svg(svg_path: Path, w, h, sty):
-    base_color = Color(0, 0, 0)
-    content_color = Color(1, 1, 1)
-    base_thickness = 0.8
-    svg_width_val = float(w)
-    svg_height_val = float(h)
-
-    with BuildPart() as base:
-        length = svg_width_val + 1.3
-        base_width_val = 11.5
-        chamfer_val = 0.2
-        corner_radius = 0.9
-        with BuildSketch() as _sketch:
-            from build123d import RectangleRounded, chamfer, Axis
-            RectangleRounded(length, base_width_val, corner_radius)
-            RectangleRounded(length + 2, 5.7, 0.2)
-        extrude(amount=base_thickness)
-        top_edges = base.faces().sort_by(Axis.Z)[-1].outer_wire().edges()
-        bottom_edges = base.faces().sort_by(Axis.Z)[0].outer_wire().edges()
-        try:
-            chamfer(top_edges + bottom_edges, length=chamfer_val)
-        except Exception as e:
-            print(f"Warning: Chamfer failed on base: {e}")
-        _set_shape_metadata(
-            base.part,
-            label="Base_Black",
-            material="Base_Black",
-            color=base_color
-        )
-
-    from build123d import Locations
-
-    def build_svg_part(z_offset: float, depth: float):
-        with BuildPart() as p:
-            with BuildSketch(Plane.XY.offset(z_offset)):
-                with Locations((-svg_width_val / 2, -svg_height_val / 2)):
-                    add(import_svg(str(svg_path)))
-            extrude(amount=depth)
-        return p.part
-
-    # Always cut a pocket from the base where content goes, so the exported bodies
-    # don't share coplanar faces that some slicers treat as interference.
-    if sty == "flush":
-        # Flush: content top sits at the base top (z = base_thickness).
-        inlay_depth = 0.2
-        floor_clearance = 0.02
-        pocket_depth = inlay_depth + floor_clearance
-        cutter_part = build_svg_part(base_thickness - pocket_depth, pocket_depth)
-        content_part = build_svg_part(base_thickness - inlay_depth, inlay_depth)
-        base.part -= cutter_part
-    else:
-        # Raised: preserve 0.2 mm visible height above base, but sink a small
-        # anchor into the base pocket to avoid coplanar-body ambiguity.
-        raised_height = 0.2
-        anchor_depth = 0.04
-        floor_clearance = 0.01
-        pocket_depth = anchor_depth + floor_clearance
-        cutter_part = build_svg_part(base_thickness - pocket_depth, pocket_depth)
-        content_part = build_svg_part(
-            base_thickness - anchor_depth,
-            raised_height + anchor_depth
-        )
-        base.part -= cutter_part
-
-    _set_shape_metadata(
-        content_part,
-        label="Content_White",
-        material="Content_White",
-        color=content_color
-    )
-
-    base_solids = base.part.solids()
-    for i, solid in enumerate(base_solids):
-        _set_shape_metadata(
-            solid,
-            label=f"Base_Black_{i + 1}",
-            material="Base_Black",
-            color=base_color
-        )
-
-    content_solids = content_part.solids()
-    for i, solid in enumerate(content_solids):
-        _set_shape_metadata(
-            solid,
-            label=f"Content_White_{i + 1}",
-            material="Content_White",
-            color=content_color
-        )
-
-    return base.part, content_part
-
+    """Compatibility wrapper; native geometry is implemented in cad_worker."""
+    from cad_worker import build_label_parts_from_svg
+    return build_label_parts_from_svg(svg_path, w, h, sty)
 def _apply_3mf_materials(three_mf_path: Path, base_item_count: int, content_item_count: int):
     ET.register_namespace("", THREEMF_CORE_NS)
     ET.register_namespace("m", THREEMF_MATERIAL_NS)
+    ET.register_namespace("p", THREEMF_PRODUCTION_NS)
 
     with zipfile.ZipFile(three_mf_path, "r") as zin:
         entries = {name: zin.read(name) for name in zin.namelist()}
@@ -189,21 +149,23 @@ def _apply_3mf_materials(three_mf_path: Path, base_item_count: int, content_item
         rid = node.attrib.get("id")
         if rid and rid.isdigit():
             max_resource_id = max(max_resource_id, int(rid))
-    material_resource_id = str(max_resource_id + 1)
+    # Meshes are renumbered 1..N below, followed by assembly N+1. Material
+    # resources share that ID space and must stay outside the final object IDs.
+    material_resource_id = str(max(max_resource_id + 1, required_items + 2))
 
     basematerials = ET.Element(
-        f"{{{THREEMF_MATERIAL_NS}}}basematerials",
+        f"{{{THREEMF_CORE_NS}}}basematerials",
         {"id": material_resource_id}
     )
     basematerials.append(
         ET.Element(
-            f"{{{THREEMF_MATERIAL_NS}}}base",
+            f"{{{THREEMF_CORE_NS}}}base",
             {"name": "Base_Black", "displaycolor": "#000000"}
         )
     )
     basematerials.append(
         ET.Element(
-            f"{{{THREEMF_MATERIAL_NS}}}base",
+            f"{{{THREEMF_CORE_NS}}}base",
             {"name": "Content_White", "displaycolor": "#FFFFFF"}
         )
     )
@@ -234,7 +196,14 @@ def _apply_3mf_materials(three_mf_path: Path, base_item_count: int, content_item
             obj.attrib["pid"] = material_resource_id
             obj.attrib["pindex"] = "1"
 
-    root.attrib["requiredextensions"] = "m"
+    # Base materials are part of core 3MF; no materials extension is needed.
+    # Preserve any independently required extensions emitted by the mesher.
+    required_extensions = root.attrib.get("requiredextensions", "").split()
+    required_extensions = [prefix for prefix in required_extensions if prefix != "m"]
+    if required_extensions:
+        root.attrib["requiredextensions"] = " ".join(required_extensions)
+    else:
+        root.attrib.pop("requiredextensions", None)
 
     # Build a Bambu/Orca-friendly assembly object with explicit components.
     # Many slicers (including Orca/Bambu family) read part/extruder metadata
@@ -243,10 +212,10 @@ def _apply_3mf_materials(three_mf_path: Path, base_item_count: int, content_item
     for obj_id in objects_by_id.keys():
         if obj_id and obj_id.isdigit():
             max_obj_id = max(max_obj_id, int(obj_id))
-    assembly_obj_id = str(max_obj_id + 1)
+    assembly_obj_id = str(max(max_obj_id, int(material_resource_id)) + 1)
     assembly_obj = ET.Element(
         f"{{{THREEMF_CORE_NS}}}object",
-        {"id": assembly_obj_id, "type": "model"}
+        {"id": assembly_obj_id, "type": "model", f"{{{THREEMF_PRODUCTION_NS}}}UUID": str(uuid4())}
     )
     assembly_components = ET.SubElement(assembly_obj, f"{{{THREEMF_CORE_NS}}}components")
 
@@ -303,7 +272,7 @@ def _apply_3mf_materials(three_mf_path: Path, base_item_count: int, content_item
         if not obj_id:
             continue
         transform_text = item.attrib.get("transform")
-        comp_attrs = {"objectid": obj_id}
+        comp_attrs = {"objectid": obj_id, f"{{{THREEMF_PRODUCTION_NS}}}UUID": str(uuid4())}
         if transform_text:
             comp_attrs["transform"] = transform_text
         ET.SubElement(assembly_components, f"{{{THREEMF_CORE_NS}}}component", comp_attrs)
@@ -345,7 +314,7 @@ def _apply_3mf_materials(three_mf_path: Path, base_item_count: int, content_item
     # Replace build with one assembly item (Bambu/Orca-style packaging).
     for item in list(build.findall(f"{{{THREEMF_CORE_NS}}}item")):
         build.remove(item)
-    build_item_attrs = {"objectid": assembly_obj_id, "printable": "1"}
+    build_item_attrs = {"objectid": assembly_obj_id, f"{{{THREEMF_PRODUCTION_NS}}}UUID": str(uuid4())}
     # Move model into positive XY with a small margin so slicers using corner-origin
     # beds don't flag "object over boundary" on import.
     margin_xy = 5.0
@@ -496,53 +465,15 @@ def _apply_3mf_materials(three_mf_path: Path, base_item_count: int, content_item
             zout.writestr(name, payload)
 
 def build_step_worker(svg_text, w, h, sty, queue):
-    try:
-        with tempfile.TemporaryDirectory() as temp_dir:
-            temp_dir_path = Path(temp_dir)
-            svg_path = temp_dir_path / "label_content.svg"
-            with open(svg_path, "w", encoding="utf-8") as f:
-                f.write(svg_text)
-            base_part, content_part = _build_label_parts_from_svg(svg_path, w, h, sty)
-            base_solids = base_part.solids()
-            content_solids = content_part.solids()
+    """Compatibility wrapper for direct native STEP callers."""
+    from cad_worker import build_step_worker as isolated_worker
+    return isolated_worker(svg_text, w, h, sty, queue)
 
-            my_assembly = Compound(
-                label="InfinityGrid_Label",
-                children=base_solids + content_solids
-            )
-            step_path = temp_dir_path / "multicolor_label.step"
-            export_step(my_assembly, str(step_path))
-            with open(step_path, "rb") as f:
-                queue.put(("ok", f.read()))
-    except Exception as e:
-        queue.put(("err", str(e)))
 
 def build_3mf_worker(svg_text, w, h, sty, queue):
-    try:
-        with tempfile.TemporaryDirectory() as temp_dir:
-            temp_dir_path = Path(temp_dir)
-            svg_path = temp_dir_path / "label_content.svg"
-            with open(svg_path, "w", encoding="utf-8") as f:
-                f.write(svg_text)
-
-            base_part, content_part = _build_label_parts_from_svg(svg_path, w, h, sty)
-            mesh = Mesher()
-            mesh.add_shape(base_part)
-            mesh.add_shape(content_part)
-
-            three_mf_path = temp_dir_path / "multicolor_label.3mf"
-            mesh.write(three_mf_path)
-            _apply_3mf_materials(
-                three_mf_path,
-                base_item_count=len(base_part.solids()),
-                content_item_count=len(content_part.solids())
-            )
-
-            with open(three_mf_path, "rb") as f:
-                queue.put(("ok", f.read()))
-    except Exception as e:
-        queue.put(("err", str(e)))
-
+    """Compatibility wrapper for direct native 3MF callers."""
+    from cad_worker import build_3mf_worker as isolated_worker
+    return isolated_worker(svg_text, w, h, sty, queue)
 # Setup CORS
 app.add_middleware(
     CORSMiddleware,
@@ -551,125 +482,319 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+app.add_middleware(
+    RequestLimitsMiddleware,
+    **asdict(RequestLimitSettings.from_env()),
+)
+
+def get_icon_catalog():
+    """Read one consistent catalog; renames and edits both invalidate its version."""
+    if not ICONS_FOLDER.exists():
+        return [], "0-0"
+    entries = []
+    for path in ICONS_FOLDER.iterdir():
+        if path.suffix.lower() != ".svg" or not path.is_file():
+            continue
+        try:
+            info = path.stat()
+        except FileNotFoundError:
+            # A live icon-library refresh may remove a file during enumeration.
+            continue
+        entries.append((path.name, info.st_size, info.st_mtime_ns))
+    entries.sort()
+    fingerprint = hashlib.sha256(json.dumps(entries, ensure_ascii=True).encode("utf-8")).hexdigest()[:16]
+    return [entry[0] for entry in entries], f"{len(entries)}-{fingerprint}"
+
 
 def get_icon_files():
-    """Get all SVG files from Icons_SVG folder."""
-    if not ICONS_FOLDER.exists():
-        print(f"Icons folder not found: {ICONS_FOLDER}")
-        return []
-    files = [f.name for f in ICONS_FOLDER.iterdir() if f.suffix.lower() == ".svg"]
-    return sorted(files)
+    return get_icon_catalog()[0]
 
 def get_icons_version():
     """Version token that changes when icon files are added/updated/removed."""
-    if not ICONS_FOLDER.exists():
-        return "0-0"
-    latest_mtime_ns = 0
-    count = 0
-    for f in ICONS_FOLDER.iterdir():
-        if f.suffix.lower() == ".svg":
-            count += 1
-            latest_mtime_ns = max(latest_mtime_ns, f.stat().st_mtime_ns)
-    return f"{count}-{latest_mtime_ns}"
+    return get_icon_catalog()[1]
 
 @app.get("/api/icons")
-async def list_icons():
+def list_icons():
     """API endpoint to list available icons."""
-    icons = get_icon_files()
-    return JSONResponse(content={"files": icons, "version": get_icons_version()})
+    icons, version = get_icon_catalog()
+    return JSONResponse(content={"files": icons, "version": version})
+
+async def _read_svg_upload(svg_file: UploadFile):
+    try:
+        raw = await svg_file.read(MAX_SVG_BYTES + 1)
+    finally:
+        await svg_file.close()
+    if len(raw) > MAX_SVG_BYTES:
+        raise HTTPException(status_code=413, detail="SVG upload is too large (maximum 2 MB).")
+    try:
+        svg_text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        raise HTTPException(status_code=422, detail="SVG must be UTF-8 encoded.") from None
+    if "<!DOCTYPE" in svg_text.upper() or "<!ENTITY" in svg_text.upper():
+        raise HTTPException(status_code=422, detail="SVG document types and entities are not supported.")
+    try:
+        root = ET.fromstring(svg_text)
+    except ET.ParseError:
+        raise HTTPException(status_code=422, detail="Upload a valid SVG document.") from None
+    if root.tag not in {"svg", "{http://www.w3.org/2000/svg}svg"}:
+        raise HTTPException(status_code=422, detail="The uploaded document must have an SVG root element.")
+    for node in root.iter():
+        if node.tag.rsplit("}", 1)[-1] in {"image", "script", "foreignObject"}:
+            raise HTTPException(status_code=422, detail="SVG must contain self-contained vector geometry.")
+        for attr, value in node.attrib.items():
+            if attr.rsplit("}", 1)[-1] == "href" and not value.startswith("#"):
+                raise HTTPException(status_code=422, detail="External SVG references are not supported.")
+    return svg_text
+
+
+def _run_export(worker, svg_content, width, height, style, format_name):
+    class Result:
+        value = None
+
+        def put(self, value):
+            self.value = value
+
+    result = Result()
+    worker(svg_content, width, height, style, result)
+    if result.value is None:
+        raise HTTPException(status_code=500, detail=f"{format_name} export failed without details.")
+    status, payload = result.value
+    if status != "ok":
+        raise HTTPException(
+            status_code=422,
+            detail=f"{format_name} could not build this geometry. Try a simpler design or another geometry mode."
+        )
+    return payload
+
+
+def _terminate_cad_process(process):
+    """Stop a child and reap it, escalating when terminate is ineffective."""
+    if process.poll() is not None:
+        return
+    try:
+        process.terminate()
+        process.wait(timeout=1.0)
+    except (subprocess.TimeoutExpired, OSError):
+        try:
+            process.kill()
+        except OSError:
+            pass
+        try:
+            process.wait(timeout=1.0)
+        except (subprocess.TimeoutExpired, OSError):
+            logger.error("CAD worker process could not be reaped (pid=%s)", process.pid)
+
+
+def _start_cad_process(request_path: Path):
+    """Start the worker with no inherited stdio or visible Windows console."""
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    return subprocess.Popen(
+        [sys.executable, str(BASE_DIR / "cad_worker.py"), str(request_path)],
+        cwd=str(BASE_DIR),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=flags,
+        close_fds=(os.name != "nt"),
+    )
+
+
+async def _run_isolated_export(format_name, svg_content, width, height, style):
+    """Run one native export in a disposable child process.
+
+    Only a small JSON status file crosses the process boundary. The potentially
+    large STEP/3MF payload stays in a private temporary output file.
+    """
+    with tempfile.TemporaryDirectory(prefix="infinitygrid-cad-") as temp_dir:
+        temp_path = Path(temp_dir)
+        svg_path = temp_path / "label_content.svg"
+        output_path = temp_path / f"multicolor_label.{format_name}"
+        status_path = temp_path / "status.json"
+        request_path = temp_path / "request.json"
+        svg_path.write_text(svg_content, encoding="utf-8")
+        request_path.write_text(
+            json.dumps({
+                "format": format_name,
+                "svg_path": str(svg_path),
+                "output_path": str(output_path),
+                "status_path": str(status_path),
+                "width": float(width),
+                "height": float(height),
+                "style": style,
+            }),
+            encoding="utf-8",
+        )
+
+        # Start-up is part of the native work budget. This matters on a cold
+        # Windows interpreter where importing the CAD stack can take seconds.
+        deadline = time.monotonic() + CAD_WORK_TIMEOUT_SECONDS
+        try:
+            process = _start_cad_process(request_path)
+        except OSError as exc:
+            raise CADWorkerCrashed("CAD worker could not be started") from exc
+        try:
+            while True:
+                if status_path.is_file():
+                    try:
+                        status = json.loads(status_path.read_text(encoding="utf-8"))
+                    except (OSError, ValueError):
+                        status = None
+                    if status is not None:
+                        if status.get("status") == "ok" and output_path.is_file():
+                            # Leave room in the 64 MiB deployment tmpfs for
+                            # the validated SVG and the child's transient CAD
+                            # file while allowing ordinary STEP assemblies.
+                            if output_path.stat().st_size > 24 * 1024 * 1024:
+                                raise CADWorkerFailed("CAD output exceeded the server limit")
+                            return output_path.read_bytes()
+                        raise CADWorkerFailed("CAD worker failed to build this geometry")
+
+                return_code = process.poll()
+                if return_code is not None:
+                    raise CADWorkerCrashed(
+                        f"CAD worker exited without a result (code {return_code})"
+                    )
+                if time.monotonic() >= deadline:
+                    raise CADWorkerTimeout("CAD export exceeded its time limit")
+                await anyio.sleep(0.05)
+        except BaseException:
+            # Cancellation and timeout both terminate the native process before
+            # the TemporaryDirectory context removes its input/output files.
+            with anyio.CancelScope(shield=True):
+                await anyio.to_thread.run_sync(_terminate_cad_process, process)
+            raise
+        finally:
+            if process.poll() is None:
+                with anyio.CancelScope(shield=True):
+                    await anyio.to_thread.run_sync(_terminate_cad_process, process)
+
+
+# A module-level seam keeps API tests deterministic without changing the
+# production path or teaching it about test doubles.
+_cad_process_runner = _run_isolated_export
+
+
+async def _watch_request_disconnect(request: Request, cancel_scope: anyio.CancelScope, state: dict):
+    """Cancel native work when the client closes its HTTP connection."""
+    receive = getattr(request, "_receive", None)
+    # Direct unit-test Requests may use Starlette's empty receiver. There is no
+    # connection to monitor in that case.
+    if receive is None or getattr(receive, "__name__", "") == "empty_receive":
+        return
+    try:
+        while True:
+            message = await receive()
+            if message.get("type") == "http.disconnect":
+                state["disconnected"] = True
+                cancel_scope.cancel()
+                return
+    except BaseException as exc:
+        if isinstance(exc, anyio.get_cancelled_exc_class()):
+            raise
+        logger.debug("Request disconnect watcher stopped: %s", exc)
+
+
+async def _run_with_disconnect_watch(request: Request, operation):
+    """Run an operation while watching the request connection."""
+    state = {"disconnected": False}
+    try:
+        with anyio.CancelScope() as disconnect_scope:
+            async with anyio.create_task_group() as task_group:
+                task_group.start_soon(_watch_request_disconnect, request, disconnect_scope, state)
+                try:
+                    result = await operation()
+                finally:
+                    task_group.cancel_scope.cancel()
+        if state["disconnected"]:
+            # Work has been cancelled and the child reaped. Complete the ASGI
+            # response lifecycle so middleware does not report a false 500.
+            raise HTTPException(status_code=499, detail="Client disconnected.")
+        return result
+    except BaseExceptionGroup as group:
+        # A parent exception plus the watcher task is represented as a group by
+        # AnyIO. Unwrap the common single-error case so FastAPI can render its
+        # normal HTTPException response instead of surfacing an exception group.
+        if len(group.exceptions) == 1:
+            raise group.exceptions[0]
+        raise
+
+
+async def _export_response(request, svg_file, width, height, style, worker, extension, media_type):
+    slots = request.app.state.export_slots
+    limiter = request.app.state.export_limiter
+    try:
+        slots.acquire_nowait()
+    except anyio.WouldBlock:
+        raise HTTPException(
+            status_code=503,
+            detail="The export queue is full. Please try again shortly.",
+            headers={"Retry-After": "5"}
+        ) from None
+    try:
+        async def operation():
+            # This deadline covers upload parsing, serialized CAD queue wait,
+            # child startup, and native work. It remains below common 90s client
+            # request limits while leaving cleanup time for the server.
+            with anyio.fail_after(CAD_REQUEST_TIMEOUT_SECONDS):
+                svg_content = await _read_svg_upload(svg_file)
+                async with limiter:
+                    return await _cad_process_runner(
+                        extension, svg_content, width, height, style
+                    )
+
+        try:
+            payload = await _run_with_disconnect_watch(request, operation)
+        except (CADWorkerTimeout, TimeoutError) as exc:
+            raise HTTPException(
+                status_code=504,
+                detail="CAD export timed out. Please try a simpler design.",
+            ) from exc
+        except CADWorkerFailed as exc:
+            raise HTTPException(
+                status_code=422,
+                detail="CAD could not build this geometry. Try a simpler design or another geometry mode.",
+            ) from exc
+        except CADWorkerCrashed as exc:
+            logger.error("CAD worker crashed: %s", exc)
+            raise HTTPException(
+                status_code=500,
+                detail="CAD export worker failed. Please try again.",
+            ) from exc
+        return Response(
+            content=payload,
+            media_type=media_type,
+            headers={"Content-Disposition": f'attachment; filename="multicolor_label.{extension}"'}
+        )
+    finally:
+        slots.release()
+
 
 @app.post("/api/export_step")
 async def export_step_endpoint(
+    request: Request,
     svg_file: UploadFile = File(...),
-    width: float = Form(...),
-    height: float = Form(...),
-    style: str = Form("flush")
+    width: float = Form(..., gt=0, le=300, allow_inf_nan=False),
+    height: float = Form(..., gt=0, le=300, allow_inf_nan=False),
+    style: Literal["flush", "raised"] = Form("flush")
 ):
-    """
-    Receives SVG File and dimensions, uses Build123d to create a Multi-Body Assembly,
-    and returns a downloadable .step file.
-    """
-    svg_content = ""
-    try:
-        # Read the uploaded file content bytes
-        svg_content_bytes = await svg_file.read()
-        svg_content = svg_content_bytes.decode('utf-8')
-        
-        class _Q:
-            def __init__(self):
-                self.items = []
-            def put(self, value):
-                self.items.append(value)
+    """Create a multi-body STEP assembly without blocking other requests."""
+    return await _export_response(
+        request, svg_file, width, height, style, build_step_worker, "step", "application/octet-stream"
+    )
 
-        q = _Q()
-        build_step_worker(svg_content, width, height, style, q)
-        if not q.items:
-            raise HTTPException(status_code=500, detail="STEP export failed without details")
-        status, payload = q.items[0]
-        if status != "ok":
-            raise HTTPException(status_code=500, detail=payload)
-        step_data = payload
-                
-        # Return the STEP file as a downloadable response
-        from fastapi import Response
-        return Response(
-            content=step_data,
-            media_type="application/octet-stream",
-            headers={"Content-Disposition": f"attachment; filename=multicolor_label.step"}
-        )
-    except HTTPException:
-        raise
-    except Exception as e:
-        import traceback
-        traceback.print_exc()
-        _save_failed_svg_debug("failed_step.svg", svg_content)
-        raise HTTPException(status_code=500, detail=str(e))
 
 @app.post("/api/export_3mf")
 async def export_3mf_endpoint(
+    request: Request,
     svg_file: UploadFile = File(...),
-    width: float = Form(...),
-    height: float = Form(...),
-    style: str = Form("flush")
+    width: float = Form(..., gt=0, le=300, allow_inf_nan=False),
+    height: float = Form(..., gt=0, le=300, allow_inf_nan=False),
+    style: Literal["flush", "raised"] = Form("flush")
 ):
-    """
-    Receives SVG File and dimensions, builds base/content as separate meshes,
-    and returns a downloadable .3mf file with black/white material assignment.
-    """
-    svg_content = ""
-    try:
-        svg_content_bytes = await svg_file.read()
-        svg_content = svg_content_bytes.decode("utf-8")
-
-        class _Q:
-            def __init__(self):
-                self.items = []
-
-            def put(self, value):
-                self.items.append(value)
-
-        q = _Q()
-        build_3mf_worker(svg_content, width, height, style, q)
-        if not q.items:
-            raise HTTPException(status_code=500, detail="3MF export failed without details")
-
-        status, payload = q.items[0]
-        if status != "ok":
-            raise HTTPException(status_code=500, detail=payload)
-
-        from fastapi import Response
-        return Response(
-            content=payload,
-            media_type="model/3mf",
-            headers={"Content-Disposition": "attachment; filename=multicolor_label.3mf"}
-        )
-    except HTTPException:
-        raise
-    except Exception as e:
-        import traceback
-        traceback.print_exc()
-        _save_failed_svg_debug("failed_3mf.svg", svg_content)
-        raise HTTPException(status_code=500, detail=str(e))
+    """Create a 3MF assembly with black/white material assignments."""
+    return await _export_response(
+        request, svg_file, width, height, style, build_3mf_worker, "3mf", "model/3mf"
+    )
 
 # Serve the Icons directory
 app.mount("/icons", StaticFiles(directory=str(ICONS_FOLDER)), name="icons")
@@ -728,4 +853,4 @@ if __name__ == "__main__":
     print("Press Ctrl+C to stop.")
     print()
 
-    uvicorn.run("server:app", host=HOST, port=PORT, reload=False)
+    uvicorn.run("server:app", host=HOST, port=PORT, reload=False, proxy_headers=False)

@@ -37,6 +37,28 @@ InfinityGrid Sticker Designer is a self-hosted web app for creating Gridfinity-s
 4. Open:
    - `http://localhost:3000`
 
+## Validation
+
+Install development dependencies with `python -m pip install -r requirements-dev.txt`.
+Run the regression checks (Node.js 22+ and the Python dependencies are required):
+
+```sh
+node --check assets/js/app.js
+node --test tests/frontend-*.test.cjs
+python -m unittest discover -s tests -v
+```
+
+The Python suite includes native STEP and 3MF round trips. The frontend suite covers
+label layouts, import/storage failures, caching, fonts, and editor state. Browser checks
+remain necessary for layout, keyboard navigation, and download behavior. GitHub Actions
+runs these automated checks on pushes and pull requests.
+
+See [the validation report](docs/VALIDATION.md) for findings, local evidence, and remaining work.
+Tags are saved on the current device; use Export JSON for portable backups.
+Search and pagination keep large collections manageable. Clear All asks for
+confirmation and removes the entire saved collection, including hidden pages and
+search results. Export JSON before clearing if you need a backup.
+
 ## Docker
 Build and run locally:
 1. `docker build -t infinitygrid-sticker:local .`
@@ -48,13 +70,38 @@ Note: `docker-compose.yml` currently references `ghcr.io/10htts/infinitygrid-sti
 Forks should update the image reference to their own registry/image.
 Runtime note: export workers use temporary files. In hardened deployments (`read_only: true`), keep a writable `/tmp` mount (tmpfs is recommended).
 
+The Compose defaults reserve 768 MB of memory and a 64 MB `/tmp` mount. CAD runs
+in a separate process for each export, with one active worker and up to eight
+active/waiting requests. Default limits are 75 seconds for native work and 85
+seconds for the queue plus native work. A client disconnect terminates its work.
+Uploads are bounded before multipart parsing, including chunked requests.
+
+Export admission defaults to 12 requests/minute per direct peer with a burst of
+eight. Forwarded IP headers are not trusted: clients behind the same reverse
+proxy share that peer's budget. The browser retries short 429/503 responses.
+See `.env.example` for overrides; set `INFINITYGRID_EXPORT_RATE_PER_MINUTE=0` to
+disable application rate limiting when an external proxy provides it.
+
+Run the isolated local container checks with:
+
+```sh
+python scripts/qualify_docker.py
+```
+
+This builds a dedicated image, tests both native formats/styles and chunked
+uploads, checks resource usage and rate limits, and removes only containers
+carrying its validation ownership label. Publishing to GHCR requires the GitHub
+Actions validation job to pass first.
+
 ## API
 - `GET /api/icons`
 - `POST /api/export_step`
 - `POST /api/export_3mf`
 
 ## Repository Layout
-- `server.py`: API and export logic.
+- `server.py`: API, export queue, and 3MF packaging.
+- `cad_worker.py`: isolated native geometry generation.
+- `request_limits.py`: request-body and export admission limits.
 - `index.html`: UI shell.
 - `assets/js/app.js`: frontend state/render/export flows.
 - `assets/css/app.css`: styling.

@@ -7,19 +7,25 @@ services:
     environment:
       PORT: "3000"
       HOST: "0.0.0.0"
+      CAD_WORK_TIMEOUT_SECONDS: "${CAD_WORK_TIMEOUT_SECONDS:-75}"
+      CAD_REQUEST_TIMEOUT_SECONDS: "${CAD_REQUEST_TIMEOUT_SECONDS:-85}"
+      INFINITYGRID_MAX_REQUEST_BYTES: "${INFINITYGRID_MAX_REQUEST_BYTES:-2162688}"
+      INFINITYGRID_EXPORT_RATE_PER_MINUTE: "${INFINITYGRID_EXPORT_RATE_PER_MINUTE:-12}"
+      INFINITYGRID_EXPORT_BURST: "${INFINITYGRID_EXPORT_BURST:-8}"
+      INFINITYGRID_EXPORT_RATE_MAX_KEYS: "${INFINITYGRID_EXPORT_RATE_MAX_KEYS:-1024}"
     expose:
       - "3000"
     read_only: true
     # Required: export endpoints write transient files via Python tempfile.
     tmpfs:
-      - /tmp:rw,noexec,nosuid,size=32m
+      - /tmp:rw,noexec,nosuid,size=${INFINITYGRID_TMP_SIZE:-64m}
     security_opt:
       - no-new-privileges:true
     cap_drop:
       - ALL
-    pids_limit: 128
-    mem_limit: 256m
-    cpus: 1.0
+    pids_limit: ${INFINITYGRID_PIDS_LIMIT:-128}
+    mem_limit: ${INFINITYGRID_MEMORY_LIMIT:-768m}
+    cpus: ${INFINITYGRID_CPUS:-1.0}
     networks:
       - app_net
 

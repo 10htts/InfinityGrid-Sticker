@@ -33,60 +33,6 @@ const MAX_ICON_PICKER_TOKENS = 5;
 // Supports both 2-part (category_name) and 3-part (category_subcategory_name) naming
 function buildIconTree(files) {
     return buildIconTreeFromCatalog(buildIconCatalog(files));
-
-    const tree = {};
-
-    files.forEach(filename => {
-        // Remove .svg extension and split by underscore
-        const baseName = filename.replace(/\.svg$/i, '');
-        const parts = baseName.split('_');
-
-        let category, subcategory, name;
-
-        if (parts.length === 2) {
-            // 2-part: category_name → Category > General > name
-            category = capitalize(parts[0]);
-            subcategory = 'General';
-            name = parts[1];
-        } else if (parts.length >= 3) {
-            // 3+ parts: category_subcategory_name → Category > Subcategory > name
-            category = capitalize(parts[0]);
-            subcategory = capitalize(parts[1]);
-            name = parts.slice(2).join('-'); // Join remaining parts with dash
-        } else {
-            // Skip files that don't match naming convention
-            return;
-        }
-
-        // Initialize category if not exists
-        if (!tree[category]) {
-            tree[category] = {};
-        }
-
-        // Initialize subcategory if not exists
-        if (!tree[category][subcategory]) {
-            tree[category][subcategory] = [];
-        }
-
-        // Add icon to subcategory (SVG only)
-        tree[category][subcategory].push({
-            name: name,
-            displayName: formatDisplayName(name),
-            filename: filename,
-            svg: filename
-        });
-    });
-
-    // Sort subcategories and icons within each
-    for (const category of Object.keys(tree)) {
-        for (const subcategory of Object.keys(tree[category])) {
-            tree[category][subcategory].sort((a, b) =>
-                a.displayName.localeCompare(b.displayName)
-            );
-        }
-    }
-
-    return tree;
 }
 
 function capitalize(str) {
@@ -211,52 +157,237 @@ let _singleExportBusy = false;
 let _batchExportBusy = false;
 let _batchExportStatus = { message: '', tone: 'info' };
 let _batchExportFormatSelection = '3mf';
+let _saveBusy = false;
+let _editorBaseline = '';
+let _iconSearchTimer = null;
+let _unreadStorageData = null;
+const _iconSourceCache = new Map();
+const _modalStack = [];
+const COLLECTION_PAGE_SIZE_OPTIONS = [24, 50];
+const PREVIEW_CONCURRENCY = 2;
+let _collectionFilter = '';
+let _collectionPage = 1;
+let _collectionPageSize = COLLECTION_PAGE_SIZE_OPTIONS[0];
+let _collectionRevision = 0;
+let _previewGeneration = 0;
+let _previewActive = 0;
+const _previewJobs = new Map();
+let _previewQueue = [];
 
 // ============================================
 // LOCAL STORAGE
 // ============================================
 const STORAGE_KEY = 'infinitygrid_tags';
-const PREVIEW_SCHEMA_VERSION = 4;
+const PREVIEW_SCHEMA_VERSION = 6;
+const MAX_IMPORT_BYTES = 10 * 1024 * 1024;
+
+function normalizeTag(tag) {
+    if (!tag || typeof tag !== 'object' || Array.isArray(tag)) throw new Error('Each tag must be an object.');
+    const normalized = {};
+    for (const [key, choices, fallback] of [
+        ['size', CONFIG.baseSizes, '1u'],
+        ['leftLayout', CONFIG.leftLayouts, '1'],
+        ['rightLayout', CONFIG.rightLayouts, '1']
+    ]) {
+        const value = tag[key] ?? fallback;
+        if (!Object.hasOwn(choices, value)) throw new Error(`Unknown ${key}: ${String(value)}`);
+        normalized[key] = String(value);
+    }
+    if (tag.id != null && (typeof tag.id !== 'string' || !/^[a-zA-Z0-9_-]{1,120}$/.test(tag.id))) {
+        throw new Error('Tag IDs must contain only letters, numbers, underscores or hyphens.');
+    }
+    normalized.id = tag.id || generateId();
+    for (const key of ['icons', 'texts']) {
+        if (tag[key] != null && !Array.isArray(tag[key])) throw new Error(`${key} must be an array.`);
+    }
+    normalized.icons = [0, 1].map(index => {
+        const icon = tag.icons?.[index];
+        if (icon == null) return null;
+        const filename = icon.svg || icon.filename;
+        if (typeof filename !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9_.-]*\.svg$/i.test(filename)) {
+            throw new Error('Icons must refer to a local SVG filename.');
+        }
+        return { filename, svg: filename, name: typeof icon.name === 'string' ? icon.name : filename.replace(/\.svg$/i, '') };
+    });
+    normalized.texts = [0, 1].map(index => {
+        const text = tag.texts?.[index] ?? '';
+        if (typeof text !== 'string' || text.length > 500) throw new Error('Text lines must be strings of at most 500 characters.');
+        return text;
+    });
+    normalized.name = typeof tag.name === 'string' && tag.name.trim() ? tag.name : normalized.texts.filter(Boolean).join(' - ') || 'Untitled';
+    normalized.textAlign = tag.textAlign === 'left' ? 'left' : 'center';
+    for (const key of ['iconSize', 'textSize']) {
+        const value = tag[key] ?? 100;
+        if (!Number.isFinite(value) || value < 10 || value > 100) throw new Error(`${key} must be between 10 and 100.`);
+        normalized[key] = value;
+    }
+    for (const key of ['createdAt', 'updatedAt']) {
+        if (Number.isFinite(tag[key])) normalized[key] = tag[key];
+    }
+    for (const key of ['contentColor', 'backgroundColor']) {
+        if (typeof tag[key] === 'string' && /^(#[0-9a-f]{3,8}|[a-z]+)$/i.test(tag[key])) normalized[key] = tag[key];
+    }
+    return normalized;
+}
+
+function showNotice(message, tone = 'info') {
+    let notice = document.getElementById('appNotice');
+    if (!notice) {
+        notice = document.createElement('div');
+        notice.id = 'appNotice';
+        notice.className = 'app-notice';
+        notice.setAttribute('role', 'status');
+        notice.setAttribute('aria-live', 'polite');
+        document.body.appendChild(notice);
+    }
+    notice.replaceChildren();
+    const text = document.createElement('span');
+    text.textContent = message;
+    const dismiss = document.createElement('button');
+    dismiss.type = 'button';
+    dismiss.className = 'notice-dismiss';
+    dismiss.setAttribute('aria-label', 'Dismiss notification');
+    dismiss.textContent = '×';
+    dismiss.onclick = () => { notice.hidden = true; };
+    notice.append(text, dismiss);
+    notice.dataset.tone = tone;
+    notice.hidden = !message;
+}
 
 function loadFromStorage() {
     try {
         const data = localStorage.getItem(STORAGE_KEY);
         if (data) {
-            state.tags = JSON.parse(data);
+            _unreadStorageData = data;
+            const tags = JSON.parse(data);
+            if (!Array.isArray(tags)) throw new Error('Saved tags must be an array.');
+            state.tags = tags.map(normalizeTag);
+            _unreadStorageData = null;
+        } else {
+            _unreadStorageData = null;
+            state.tags = [];
         }
     } catch (e) {
         console.error('Failed to load from localStorage:', e);
         state.tags = [];
+        showNotice('Saved tags could not be read. Export JSON to recover the original data before restoring a backup.', 'error');
     }
 }
 
-function saveToStorage() {
+function saveToStorage(tags = state.tags, { allowUnreadRecoveryReset = false } = {}) {
     try {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(state.tags));
+        if (_unreadStorageData !== null && !allowUnreadRecoveryReset) throw new Error('Export the unreadable saved data first, then restore a valid backup.');
+        // Previews are derived data; keeping them out of storage leaves room for labels.
+        const portable = tags.map(({ preview, previewVersion, ...tag }) => tag);
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(portable));
+        return true;
     } catch (e) {
         console.error('Failed to save to localStorage:', e);
+        showNotice(`Changes could not be saved. ${e.message} You can export JSON as a backup.`, 'error');
+        return false;
     }
 }
 
-// Generate SVG previews for tags that don't have one (e.g. loaded from old storage)
-async function generateMissingPreviews() {
-    let changed = false;
-    for (const tag of state.tags) {
-        if (!tag.preview || tag.previewVersion !== PREVIEW_SCHEMA_VERSION) {
-            try {
-                const svgString = await generateSVGString(tag);
-                tag.preview = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svgString);
-                tag.previewVersion = PREVIEW_SCHEMA_VERSION;
-                changed = true;
-                // Update the img in the DOM immediately
-                const img = document.querySelector(`img[data-tag-id="${tag.id}"]`);
-                if (img) img.src = tag.preview;
-            } catch (e) {
-                console.error('Preview generation failed for tag:', tag.id, e);
+function getFilteredTags() {
+    const query = _collectionFilter.trim().toLowerCase();
+    if (!query) return state.tags;
+    return state.tags.filter(tag => [tag.name, ...(tag.texts || [])].some(value =>
+        String(value || '').toLowerCase().includes(query)
+    ));
+}
+
+function getVisibleTags() {
+    const filtered = getFilteredTags();
+    const pageCount = Math.max(1, Math.ceil(filtered.length / _collectionPageSize));
+    _collectionPage = Math.min(Math.max(1, _collectionPage), pageCount);
+    const start = (_collectionPage - 1) * _collectionPageSize;
+    return { filtered, pageCount, visible: filtered.slice(start, start + _collectionPageSize) };
+}
+
+function updateTagSearch(value) {
+    _collectionFilter = String(value || '');
+    _collectionPage = 1;
+    renderDashboard();
+    const input = document.getElementById('tagSearch');
+    if (input) {
+        input.focus();
+        input.setSelectionRange?.(input.value.length, input.value.length);
+    }
+}
+
+function updateTagPage(page) {
+    const nextPage = Number(page);
+    if (!Number.isFinite(nextPage)) return;
+    _collectionPage = Math.max(1, Math.floor(nextPage));
+    renderDashboard();
+}
+
+function updateTagPageSize(value) {
+    const nextSize = Number(value);
+    if (!COLLECTION_PAGE_SIZE_OPTIONS.includes(nextSize)) return;
+    _collectionPageSize = nextSize;
+    _collectionPage = 1;
+    renderDashboard();
+}
+
+function pumpPreviewQueue() {
+    while (_previewActive < PREVIEW_CONCURRENCY && _previewQueue.length) {
+        const job = _previewQueue.shift();
+        if (!job || _previewJobs.get(job.id) !== job || job.generation !== _previewGeneration) {
+            if (job && _previewJobs.get(job.id) === job) _previewJobs.delete(job.id);
+            continue;
+        }
+        job.started = true;
+        _previewActive++;
+        Promise.resolve().then(() => generateSVGString(job.tag)).then(svgString => {
+            if (job.generation !== _previewGeneration) return;
+            const currentTag = state.tags.find(tag => tag.id === job.id);
+            if (currentTag !== job.tag) return;
+            currentTag.preview = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svgString);
+            currentTag.previewVersion = PREVIEW_SCHEMA_VERSION;
+            const img = document.querySelector(`img[data-tag-id="${job.id}"]`);
+            if (img) img.src = currentTag.preview;
+        }).catch(error => {
+            if (job.generation === _previewGeneration) console.error('Preview generation failed for tag:', job.id, error);
+        }).finally(() => {
+            _previewActive--;
+            // A replacement with the same ID may already have a newer job.
+            // Never let the old job's cleanup remove that replacement.
+            if (_previewJobs.get(job.id) === job) _previewJobs.delete(job.id);
+            pumpPreviewQueue();
+        });
+    }
+}
+
+// Queue only the currently displayed page. Queued work is discarded when the
+// filter/page changes; active work can finish but cannot update stale DOM.
+function generateMissingPreviews(tags = getVisibleTags().visible) {
+    _previewGeneration++;
+    const generation = _previewGeneration;
+    const visibleIds = new Set(tags.map(tag => tag.id));
+    const visibleById = new Map(tags.map(tag => [tag.id, tag]));
+    _previewQueue = _previewQueue.filter(job => visibleIds.has(job.id) && _previewJobs.get(job.id) === job);
+    for (const job of _previewJobs.values()) {
+        if (visibleIds.has(job.id)) {
+            if (visibleById.get(job.id) !== job.tag) {
+                // Active work cannot be forcibly cancelled by all browsers,
+                // so detach it and enqueue a fresh job for the replacement.
+                // Its completion is generation-stale and cleanup is identity guarded.
+                if (_previewJobs.get(job.id) === job) _previewJobs.delete(job.id);
+            } else {
+                job.generation = generation;
             }
         }
+        else if (!job.started) _previewJobs.delete(job.id);
     }
-    if (changed) saveToStorage();
+    tags.forEach(tag => {
+        if (tag.preview && tag.previewVersion === PREVIEW_SCHEMA_VERSION) return;
+        if (_previewJobs.has(tag.id)) return;
+        const job = { id: tag.id, tag, generation, started: false };
+        _previewJobs.set(tag.id, job);
+        _previewQueue.push(job);
+    });
+    pumpPreviewQueue();
 }
 
 // ============================================
@@ -298,6 +429,7 @@ async function fetchIconsFromBackend({ onlyIfChanged = false, preservePickerStat
 
         ICONS_CACHE_TOKEN = nextVersion;
         ICONS_FILES = nextFiles;
+        if (hasChanged) _iconSourceCache.clear();
 
         // Rebuild icon tree
         rebuildIconTree({ preservePickerState });
@@ -329,11 +461,16 @@ async function fetchIconsFromBackend({ onlyIfChanged = false, preservePickerStat
 
 // Refresh icons from backend
 async function refreshIcons() {
-    const result = await fetchIconsFromBackend({ preservePickerState: true });
+    const result = await fetchIconsFromBackend({ onlyIfChanged: true, preservePickerState: true });
     if (result.success) {
-        console.log(`Loaded ${ICONS_FILES.length} icons`);
+        showNotice(`${ICONS_FILES.length} icons available.`, 'success');
+        if (result.changed) {
+            state.tags.forEach(tag => { delete tag.preview; });
+            renderDashboard();
+            if (document.getElementById('editorModal').classList.contains('active')) renderCanvas();
+        }
     } else {
-        alert('Failed to load icons.\n\nMake sure the server is running:\npython server.py');
+        showNotice('Could not refresh icons. Check the connection and try again.', 'error');
     }
 }
 
@@ -372,10 +509,9 @@ function getAspectRatio(sizeKey) {
 }
 
 function escapeHtml(text) {
-    if (!text) return '';
-    const div = document.createElement('div');
-    div.textContent = text;
-    return div.innerHTML;
+    return String(text ?? '').replace(/[&<>"']/g, char => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+    })[char]);
 }
 
 function escapeInlineJs(text) {
@@ -415,7 +551,7 @@ function getIconPath(icon) {
 
 function buildIconUrl(filename, bustCache = false) {
     const clean = String(filename || '').replace(/^\/+/, '');
-    let url = CONFIG.iconsBasePath + clean;
+    let url = CONFIG.iconsBasePath + encodeURIComponent(clean);
     if (bustCache) {
         const sep = url.includes('?') ? '&' : '?';
         url += `${sep}v=${encodeURIComponent(ICONS_CACHE_TOKEN)}`;
@@ -645,6 +781,7 @@ function setBatchExportStatus(message = '', tone = 'info', isBusy = _batchExport
 function renderDashboard() {
     const dashboard = document.getElementById('dashboard');
     const hasTags = state.tags.length > 0;
+    const { filtered, pageCount, visible } = getVisibleTags();
     const header = `
                 <div class="dashboard-header">
                     <h2>Your Tags (${state.tags.length})</h2>
@@ -654,6 +791,7 @@ function renderDashboard() {
                         <div class="dashboard-tools">
                             <button class="btn btn-secondary btn-sm" onclick="importTagsJSON()" title="Import JSON">Import JSON</button>
                             <button class="btn btn-secondary btn-sm" onclick="exportTagsJSON()" title="Export JSON">Export JSON</button>
+                            <button class="btn btn-secondary btn-sm" onclick="clearAllTags()" title="Clear all tags from this device" ${hasTags || _unreadStorageData !== null ? '' : 'disabled'}>Clear All</button>
                         </div>
                     </div>
                 </div>
@@ -682,25 +820,52 @@ function renderDashboard() {
                     <div class="empty-state">
                         <div class="empty-state-icon">◧</div>
                         <h3>No Tags Created Yet</h3>
-                        <p>Click "Add New Tag" to create your first label</p>
+                        <p>Choose a size, add an icon or text, and export a printable label.</p>
+                        <button type="button" class="btn btn-primary" onclick="openEditor()">+ Create your first tag</button>
                     </div>
                 ` + batchDock;
         syncBatchExportControls();
         return;
     }
 
-    const rows = state.tags.map(tag => {
+    const collectionTools = `
+                <div class="collection-tools" role="search" aria-label="Search and page through your tags">
+                    <label class="collection-search-label" for="tagSearch">Search tags</label>
+                    <input id="tagSearch" class="form-input collection-search" type="search" value="${escapeHtml(_collectionFilter)}"
+                        placeholder="Search by name or text" autocomplete="off" oninput="updateTagSearch(this.value)">
+                    <label class="collection-page-size-label" for="tagPageSize">Per page</label>
+                    <select id="tagPageSize" class="form-select collection-page-size" onchange="updateTagPageSize(this.value)">
+                        ${COLLECTION_PAGE_SIZE_OPTIONS.map(size => `<option value="${size}" ${_collectionPageSize === size ? 'selected' : ''}>${size}</option>`).join('')}
+                    </select>
+                    <span class="collection-result-count" aria-live="polite">Showing ${filtered.length ? ((_collectionPage - 1) * _collectionPageSize + 1) : 0}–${Math.min(_collectionPage * _collectionPageSize, filtered.length)} of ${filtered.length}</span>
+                </div>`;
+
+    if (!filtered.length) {
+        dashboard.innerHTML = header + collectionTools + `
+                    <div class="empty-state collection-empty-state">
+                        <div class="empty-state-icon">⌕</div>
+                        <h3>No matching tags</h3>
+                        <p>Try a different search or clear the search to view your collection.</p>
+                        <button type="button" class="btn btn-secondary" onclick="updateTagSearch('')">Clear search</button>
+                    </div>
+                ` + batchDock;
+        syncBatchExportControls();
+        return;
+    }
+
+    const rows = visible.map(tag => {
         return `
                 <tr data-id="${tag.id}">
                     <td class="table-preview-cell" data-label="Preview">
-                        <div class="table-preview table-preview-interactive"
+                        <div class="table-preview table-preview-interactive" role="button" tabindex="0"
+                             aria-label="Edit ${escapeHtml(tag.name)}" onkeydown="if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); editTag('${tag.id}'); }"
                              onclick="handleTagPreviewClick(event, '${tag.id}')"
                              onpointerdown="startTagPreviewPress(event, '${tag.id}')"
                              onpointerup="endTagPreviewPress()"
                              onpointercancel="cancelTagPreviewPress()"
                              onpointerleave="cancelTagPreviewPress()"
                              oncontextmenu="handleTagPreviewContext(event, '${tag.id}')">
-                            <img data-tag-id="${tag.id}" alt="${escapeHtml(tag.name)}" src="${tag.preview || ''}" draggable="false">
+                            <img data-tag-id="${tag.id}" alt="${escapeHtml(tag.name)}" ${tag.preview ? `src="${tag.preview}"` : ''} loading="lazy" decoding="async" draggable="false">
                         </div>
                     </td>
                     <td class="table-text-cell" data-label="Name">
@@ -708,14 +873,15 @@ function renderDashboard() {
                         <div class="tag-meta">${CONFIG.baseSizes[tag.size].label}</div>
                     </td>
                     <td class="table-actions-cell" data-label="Actions">
-                        <button class="btn btn-icon" onclick="editTag('${tag.id}')" title="Edit">✏️</button>
-                        <button class="btn btn-icon" onclick="deleteTag('${tag.id}')" title="Delete">🗑️</button>
+                        <button class="btn btn-icon" onclick="editTag('${tag.id}')" title="Edit" aria-label="Edit tag ${escapeHtml(tag.name)}">✏️</button>
+                        <button class="btn btn-icon" onclick="deleteTag('${tag.id}')" title="Delete" aria-label="Delete tag ${escapeHtml(tag.name)}">🗑️</button>
                     </td>
                 </tr>
                 `;
     }).join('');
 
     dashboard.innerHTML = header + `
+                ${collectionTools}
                 <table class="tags-table">
                     <thead>
                         <tr>
@@ -728,6 +894,11 @@ function renderDashboard() {
                         ${rows}
                     </tbody>
                 </table>
+                <nav class="collection-pagination" aria-label="Tag collection pages">
+                    <button type="button" class="btn btn-secondary btn-sm" id="tagPrevPage" onclick="updateTagPage(${_collectionPage - 1})" ${_collectionPage <= 1 ? 'disabled' : ''}>Previous</button>
+                    <span aria-live="polite">Page ${_collectionPage} of ${pageCount}</span>
+                    <button type="button" class="btn btn-secondary btn-sm" id="tagNextPage" onclick="updateTagPage(${_collectionPage + 1})" ${_collectionPage >= pageCount ? 'disabled' : ''}>Next</button>
+                </nav>
             ` + batchDock;
     syncBatchExportControls();
 
@@ -748,7 +919,7 @@ function renderSizeSelector() {
                     <label for="sizeSelect">Size</label>
                     <select id="sizeSelect" class="form-select editor-dropdown" onchange="selectSize(this.value)">
                         ${Object.entries(CONFIG.baseSizes).map(([key, size]) =>
-        `<option value="${key}" ${state.currentSize === key ? 'selected' : ''}>${size.label} (${size.width}x${size.height})</option>`
+        `<option value="${key}" ${state.currentSize === key ? 'selected' : ''}>${size.label} (${size.width} × ${size.height} mm)</option>`
     ).join('')}
                     </select>
                 </div>
@@ -818,13 +989,12 @@ function renderZoneEditor() {
 }
 
 function openSlotEditorModal() {
-    const modal = document.getElementById('slotEditorModal');
-    if (modal) modal.classList.add('active');
+    showModal('slotEditorModal');
 }
 
 function closeSlotEditorModal() {
-    const modal = document.getElementById('slotEditorModal');
-    if (modal) modal.classList.remove('active');
+    clearTimeout(_iconSearchTimer);
+    hideModal('slotEditorModal');
 }
 
 async function openIconPicker() {
@@ -832,10 +1002,6 @@ async function openIconPicker() {
     const panel = document.getElementById('slotEditorPanel');
     if (!panel) return;
     beginZoneEditSession();
-    await fetchIconsFromBackend({
-        onlyIfChanged: true,
-        preservePickerState: true
-    });
     renderIconZonePanel(panel, state.selectedZone.index);
     openSlotEditorModal();
 }
@@ -848,13 +1014,14 @@ function renderIconZonePanel(panel, index) {
     panel.innerHTML = `
                 <div class="zone-editor-header">
                     <span class="zone-editor-title">Select ${label}</span>
-                    <button class="zone-editor-close" onclick="cancelZoneEdit()" title="Cancel">&times;</button>
+                    <button class="zone-editor-close" onclick="cancelZoneEdit()" title="Cancel" aria-label="Close icon picker">&times;</button>
                 </div>
                 <div class="zone-editor-body icon-picker-body">
                     <div class="icon-search">
                         <input type="text"
                                class="zone-input"
                                placeholder="Search icons..."
+                               aria-label="Search icons"
                                value="${escapeHtml(pickerState.query)}"
                                oninput="updateIconSearch(this.value, ${index}, this.selectionStart)">
                     </div>
@@ -889,7 +1056,7 @@ function renderInlineIconZonePanel(panel, index) {
                         <span>Icon Size</span>
                         <span class="text-size-value" id="iconSizeValue">${state.iconSize}%</span>
                     </label>
-                    <input type="range"
+                    <input type="range" aria-label="Icon size"
                            min="10"
                            max="100"
                            value="${state.iconSize}"
@@ -910,6 +1077,7 @@ function renderInlineTextZonePanel(panel, index) {
                     <input type="text"
                            class="zone-input"
                            id="zoneInlineTextInput"
+                           aria-label="${label}" maxlength="500"
                            placeholder="Enter text..."
                            value="${escapeHtml(state.texts[index])}"
                            oninput="updateText(${index}, this.value)">
@@ -921,7 +1089,7 @@ function renderInlineTextZonePanel(panel, index) {
                                 class="text-align-btn ${state.textAlign === 'left' ? 'active' : ''}"
                                 onclick="updateTextAlign('left')"
                                 title="Align left"
-                                aria-label="Align left">
+                                aria-label="Align left" aria-pressed="${state.textAlign === 'left'}">
                             <svg class="text-align-icon" viewBox="0 0 20 14" aria-hidden="true">
                                 <line x1="1.5" y1="2" x2="16.5" y2="2"></line>
                                 <line x1="1.5" y1="7" x2="12.5" y2="7"></line>
@@ -932,7 +1100,7 @@ function renderInlineTextZonePanel(panel, index) {
                                 class="text-align-btn ${state.textAlign === 'center' ? 'active' : ''}"
                                 onclick="updateTextAlign('center')"
                                 title="Align center"
-                                aria-label="Align center">
+                                aria-label="Align center" aria-pressed="${state.textAlign === 'center'}">
                             <svg class="text-align-icon" viewBox="0 0 20 14" aria-hidden="true">
                                 <line x1="2.5" y1="2" x2="17.5" y2="2"></line>
                                 <line x1="4.5" y1="7" x2="15.5" y2="7"></line>
@@ -946,7 +1114,7 @@ function renderInlineTextZonePanel(panel, index) {
                         <span>Text Size</span>
                         <span class="text-size-value" id="textSizeValue">${state.textSize}%</span>
                     </label>
-                    <input type="range"
+                    <input type="range" aria-label="Text size"
                            min="10"
                            max="100"
                            value="${state.textSize}"
@@ -1014,7 +1182,7 @@ function renderTreeview(zoneIndex) {
 function renderIconFilterPill(label, count, isActive, onClick, extraClass = '') {
     const className = ['icon-picker-pill', isActive ? 'active' : '', extraClass].filter(Boolean).join(' ');
     return `
-                <button type="button" class="${className}" onclick="${onClick}">
+                <button type="button" class="${className}" aria-pressed="${isActive}" onclick="${onClick}">
                     <span>${escapeHtml(label)}</span>
                     ${typeof count === 'number' ? `<span class="icon-picker-pill-count">${count}</span>` : ''}
                 </button>
@@ -1158,9 +1326,10 @@ function renderIconGallery(zoneIndex, icons) {
                         <button type="button"
                                 class="icon-gallery-item ${state.icons[zoneIndex] && state.icons[zoneIndex].filename === icon.filename ? 'selected' : ''}"
                                 data-filename="${escapeHtml(icon.filename)}"
+                                aria-pressed="${Boolean(state.icons[zoneIndex] && state.icons[zoneIndex].filename === icon.filename)}"
                                 onclick="selectIconByFilename(${zoneIndex}, '${escapeInlineJs(icon.filename)}')">
                             <div class="icon-gallery-preview">
-                                <img src="${buildIconUrl(icon.svg, true)}" alt="${escapeHtml(icon.displayName)}" onerror="this.style.display='none';">
+                                <img src="${buildIconUrl(icon.svg, true)}" alt="" loading="lazy" decoding="async" onerror="this.style.display='none';">
                             </div>
                             <span class="icon-gallery-name">${escapeHtml(icon.displayName)}</span>
                         </button>
@@ -1212,7 +1381,9 @@ function computeZonePositions() {
             }
         }
         if (hasText) {
-            zones.push({ type: 'text', index: 0, left: 0, top: 50, width: 100, height: 50 });
+            for (let i = 0; i < rightConfig.textCount; i++) {
+                zones.push({ type: 'text', index: i, left: 0, top: 50 + i * 50 / rightConfig.textCount, width: 100, height: 50 / rightConfig.textCount });
+            }
         }
     } else {
         // Horizontal layout — compute icon area width
@@ -1276,13 +1447,16 @@ async function renderCanvas() {
         const isSelected = sel && sel.type === z.type && sel.index === z.index;
         const cls = 'canvas-zone' + (isSelected ? ' slot-selected' : '');
         const isEmpty = z.type === 'icon' ? !state.icons[z.index] : !state.texts[z.index];
-        const emptyLabel = isEmpty ? (z.type === 'icon' ? '+' : '') : '';
+        const label = z.type === 'icon' ? getIconZoneLabel(z.index) : getTextZoneLabel(z.index);
+        const emptyLabel = isEmpty ? `+ ${label}` : '';
         const emptyCls = isEmpty ? ' canvas-zone-empty' : '';
-        return `<div class="${cls}${emptyCls}" style="left:${z.left}%;top:${z.top}%;width:${z.width}%;height:${z.height}%"
-                    onclick="selectZone('${z.type}', ${z.index}); event.stopPropagation();">${emptyLabel}</div>`;
+        return `<button type="button" class="${cls}${emptyCls}" aria-label="Edit ${label}" aria-pressed="${Boolean(isSelected)}" style="left:${z.left}%;top:${z.top}%;width:${z.width}%;height:${z.height}%"
+                    onclick="selectZone('${z.type}', ${z.index}); event.stopPropagation();">${emptyLabel}</button>`;
     }).join('');
 
-    canvas.innerHTML = `<img src="${dataUrl}"><div class="canvas-overlays">${overlayHtml}</div>`;
+    const focusedSlot = canvas.querySelector(':focus')?.getAttribute('aria-label');
+    canvas.innerHTML = `<img src="${dataUrl}" alt="Label preview"><div class="canvas-overlays">${overlayHtml}</div>`;
+    if (focusedSlot) Array.from(canvas.querySelectorAll('button')).find(button => button.getAttribute('aria-label') === focusedSlot)?.focus();
     updateAutoName();
 }
 
@@ -1367,6 +1541,7 @@ function cancelZoneEdit() {
 }
 
 function openEditor(tagId = null) {
+    if (_singleExportBusy || _saveBusy) return;
     state.editingId = tagId;
     state.selectedZone = null;
     clearIconPickerState();
@@ -1387,6 +1562,8 @@ function openEditor(tagId = null) {
             state.textAlign = tag.textAlign === 'left' ? 'left' : 'center';
             state.iconSize = tag.iconSize != null ? tag.iconSize : 100;
             state.textSize = tag.textSize != null ? tag.textSize : 100;
+            state.contentColor = tag.contentColor;
+            state.backgroundColor = tag.backgroundColor;
             document.getElementById('modalTitle').textContent = 'Edit Tag';
         }
     } else {
@@ -1399,6 +1576,8 @@ function openEditor(tagId = null) {
         state.textAlign = 'center';
         state.iconSize = 100;
         state.textSize = 100;
+        state.contentColor = undefined;
+        state.backgroundColor = undefined;
         document.getElementById('modalTitle').textContent = 'Create New Tag';
         const exportFormatSelect = document.getElementById('exportFormatSelect');
         if (exportFormatSelect) exportFormatSelect.value = '3mf';
@@ -1411,15 +1590,22 @@ function openEditor(tagId = null) {
     renderZoneEditor();
     renderCanvas();
 
-    document.getElementById('editorModal').classList.add('active');
+    _editorBaseline = JSON.stringify(buildTagData());
+    showModal('editorModal');
 }
 
-function closeEditor() {
-    document.getElementById('editorModal').classList.remove('active');
+function closeEditor(force = false) {
+    if (!force && _saveBusy) return;
+    if (!force && _singleExportBusy) {
+        showNotice('Your download is being prepared. Keep the editor open until it finishes.');
+        return;
+    }
+    if (!force && hasUnsavedChanges() && !confirm('Discard unsaved changes to this tag?')) return;
+    closeSlotEditorModal();
+    hideModal('editorModal');
     state.selectedZone = null;
     clearIconPickerState();
     clearZoneEditSession();
-    closeSlotEditorModal();
     state.editingId = null;
     setSingleExportBusyState(false);
     setSingleExportStatus('');
@@ -1533,7 +1719,12 @@ function updateIconSearch(value, zoneIndex, cursorPosition = null) {
         ...pickerState,
         query: value
     });
-    rerenderIconPicker(zoneIndex, { focusSearch: true, cursorPosition });
+    clearTimeout(_iconSearchTimer);
+    _iconSearchTimer = setTimeout(() => {
+        if (document.getElementById('slotEditorModal').classList.contains('active')) {
+            rerenderIconPicker(zoneIndex, { focusSearch: true, cursorPosition });
+        }
+    }, 120);
 }
 
 function setIconPickerCategory(zoneIndex, categoryToken) {
@@ -1612,10 +1803,11 @@ function clearIcon(index) {
 }
 
 async function saveTag(closeAfterSave = true) {
+    if (_saveBusy) return false;
     const name = generateTagName();
 
     if (name === 'Untitled') {
-        alert('Please add at least one icon or text to create a tag');
+        showNotice('Add an icon or text before saving a tag.', 'error');
         return false;
     }
 
@@ -1635,6 +1827,12 @@ async function saveTag(closeAfterSave = true) {
         updatedAt: Date.now()
     };
 
+    _saveBusy = true;
+    const saveRevision = _collectionRevision;
+    document.querySelectorAll('.modal-primary-actions button').forEach(button => { button.disabled = true; });
+    const editingId = state.editingId;
+    const savedSnapshot = JSON.stringify(buildTagData());
+    const nextTags = [...state.tags];
     // Generate SVG preview image
     try {
         const svgString = await generateSVGString(tagData);
@@ -1644,22 +1842,38 @@ async function saveTag(closeAfterSave = true) {
         console.error('Failed to generate preview:', e);
     }
 
-    if (state.editingId) {
+    // Clear All may have been confirmed while preview generation was pending.
+    // Never allow that stale save to repopulate the collection.
+    if (saveRevision !== _collectionRevision) {
+        _saveBusy = false;
+        document.querySelectorAll('.modal-primary-actions button').forEach(button => { button.disabled = false; });
+        return false;
+    }
+
+    if (editingId) {
         // Update existing
-        const index = state.tags.findIndex(t => t.id === state.editingId);
+        const index = nextTags.findIndex(t => t.id === editingId);
         if (index !== -1) {
-            state.tags[index] = tagData;
+            tagData.createdAt = nextTags[index].createdAt;
+            nextTags[index] = tagData;
         }
     } else {
         // Add new
         tagData.createdAt = Date.now();
-        state.tags.unshift(tagData);
+        nextTags.unshift(tagData);
     }
 
-    saveToStorage();
+    const persisted = saveToStorage(nextTags);
+    _saveBusy = false;
+    document.querySelectorAll('.modal-primary-actions button').forEach(button => { button.disabled = false; });
+    if (!persisted) return false;
+    state.tags = nextTags;
+    state.editingId = tagData.id;
+    _editorBaseline = savedSnapshot;
     renderDashboard();
-    if (closeAfterSave) {
-        closeEditor();
+    showNotice('Tag saved on this device.', 'success');
+    if (closeAfterSave && !hasUnsavedChanges()) {
+        closeEditor(true);
     }
     return true;
 }
@@ -1735,9 +1949,6 @@ async function downloadCurrentExport() {
         }
 
         setSingleExportStatus(`${upperFormat} download started.`, 'success');
-        setTimeout(() => {
-            if (!_singleExportBusy) setSingleExportStatus('');
-        }, 2200);
     } catch (err) {
         console.error('Export failed:', err);
         const isTimeout = err && err.name === 'AbortError';
@@ -1746,7 +1957,6 @@ async function downloadCurrentExport() {
             ? `${formatLabel} export timed out after 90 seconds.`
             : `Failed to export ${formatLabel}: ${err && err.message ? err.message : 'Unknown error'}`;
         setSingleExportStatus(msg, 'error');
-        alert(msg);
     } finally {
         setSingleExportBusyState(false);
     }
@@ -1868,6 +2078,100 @@ async function generateContourSVGString(tagData) {
             </svg>`;
 }
 
+const EXPORT_RETRY_STATUSES = new Set([429, 503]);
+const EXPORT_RETRY_AFTER_CAP_MS = 15000;
+const EXPORT_TIMEOUT_MS = 90000;
+
+function getRetryAfterDelayMs(value, now = Date.now()) {
+    if (value == null || value === '') return 0;
+    const seconds = Number(String(value).trim());
+    if (Number.isFinite(seconds)) return Math.max(0, Math.min(EXPORT_RETRY_AFTER_CAP_MS, seconds * 1000));
+    const timestamp = Date.parse(String(value));
+    if (!Number.isFinite(timestamp)) return 0;
+    return Math.max(0, Math.min(EXPORT_RETRY_AFTER_CAP_MS, timestamp - now));
+}
+
+function createExportAbortError() {
+    const error = new Error('The export request was cancelled or timed out.');
+    error.name = 'AbortError';
+    return error;
+}
+
+function waitForExportRetry(delayMs, signal) {
+    if (signal.aborted) return Promise.reject(createExportAbortError());
+    if (delayMs <= 0) return Promise.resolve();
+    return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+            signal.removeEventListener('abort', onAbort);
+            resolve();
+        }, delayMs);
+        const onAbort = () => {
+            clearTimeout(timer);
+            signal.removeEventListener('abort', onAbort);
+            reject(createExportAbortError());
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+    });
+}
+
+async function readExportResponseError(response) {
+    let message = '';
+    try { message = await response.text(); } catch (error) { /* use the HTTP status below */ }
+    const error = new Error(message || `HTTP ${response.status}`);
+    error.name = 'ExportHttpError';
+    error.status = response.status;
+    error.noGeometryFallback = EXPORT_RETRY_STATUSES.has(response.status);
+    return error;
+}
+
+// Keep retry/backoff policy in one place so single and batch geometry exports
+// share the same total timeout and never resubmit a different geometry mode
+// just because the server is rate-limiting or unavailable.
+async function fetchExportWithRetry(url, options = {}, {
+    timeoutMs = EXPORT_TIMEOUT_MS,
+    maxRetries = 3,
+    signal: externalSignal = null,
+    sleep = waitForExportRetry,
+    consume = null
+} = {}) {
+    const controller = new AbortController();
+    const abortFromCaller = () => controller.abort();
+    if (externalSignal) {
+        if (externalSignal.aborted) controller.abort();
+        else externalSignal.addEventListener('abort', abortFromCaller, { once: true });
+    }
+    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+    const deadline = Date.now() + timeoutMs;
+    try {
+        for (let attempt = 0; ; attempt++) {
+            if (controller.signal.aborted) throw createExportAbortError();
+            let response;
+            try {
+                response = await fetch(url, { ...options, signal: controller.signal });
+            } catch (error) {
+                if (controller.signal.aborted || error?.name === 'AbortError') throw error;
+                throw error;
+            }
+            if (response.ok) {
+                const value = consume ? await consume(response) : response;
+                if (controller.signal.aborted) throw createExportAbortError();
+                return value;
+            }
+            if (!EXPORT_RETRY_STATUSES.has(response.status) || attempt >= maxRetries) {
+                throw await readExportResponseError(response);
+            }
+            const remainingMs = Math.max(0, deadline - Date.now());
+            if (remainingMs <= 0) throw createExportAbortError();
+            const retryAfter = response.headers?.get?.('Retry-After');
+            const delayMs = Math.min(getRetryAfterDelayMs(retryAfter), remainingMs);
+            await sleep(delayMs, controller.signal);
+        }
+    } finally {
+        clearTimeout(timeoutId);
+        externalSignal?.removeEventListener('abort', abortFromCaller);
+    }
+}
+
 async function requestSTEPBlob(svgString, size, styleVal) {
     const formData = new FormData();
     const svgBlob = new Blob([svgString], { type: 'image/svg+xml' });
@@ -1876,24 +2180,10 @@ async function requestSTEPBlob(svgString, size, styleVal) {
     formData.append('height', size.height);
     formData.append('style', styleVal);
 
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 90000);
-    let response;
-    try {
-        response = await fetch('/api/export_step', {
-            method: 'POST',
-            body: formData,
-            signal: controller.signal
-        });
-    } finally {
-        clearTimeout(timeoutId);
-    }
-
-    if (!response.ok) {
-        const err = await response.text();
-        throw new Error(err);
-    }
-    return await response.blob();
+    return await fetchExportWithRetry('/api/export_step', {
+        method: 'POST',
+        body: formData
+    }, { consume: response => response.blob() });
 }
 
 async function request3MFBlob(svgString, size, styleVal) {
@@ -1904,24 +2194,10 @@ async function request3MFBlob(svgString, size, styleVal) {
     formData.append('height', size.height);
     formData.append('style', styleVal);
 
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 90000);
-    let response;
-    try {
-        response = await fetch('/api/export_3mf', {
-            method: 'POST',
-            body: formData,
-            signal: controller.signal
-        });
-    } finally {
-        clearTimeout(timeoutId);
-    }
-
-    if (!response.ok) {
-        const err = await response.text();
-        throw new Error(err);
-    }
-    return await response.blob();
+    return await fetchExportWithRetry('/api/export_3mf', {
+        method: 'POST',
+        body: formData
+    }, { consume: response => response.blob() });
 }
 
 async function buildSTEPBlobWithFallback(tagData, size, styleVal, preferredMode) {
@@ -1939,6 +2215,7 @@ async function buildSTEPBlobWithFallback(tagData, size, styleVal, preferredMode)
             const compatSvg = await generateContourSVGString(tagData);
             return await requestSTEPBlob(compatSvg, size, styleVal);
         } catch (err) {
+            if (err?.name === 'AbortError' || err?.noGeometryFallback) throw err;
             errors.push(`${mode}: ${err && err.message ? err.message : String(err)}`);
         }
     }
@@ -1961,6 +2238,7 @@ async function build3MFBlobWithFallback(tagData, size, styleVal, preferredMode) 
             const compatSvg = await generateContourSVGString(tagData);
             return await request3MFBlob(compatSvg, size, styleVal);
         } catch (err) {
+            if (err?.name === 'AbortError' || err?.noGeometryFallback) throw err;
             errors.push(`${mode}: ${err && err.message ? err.message : String(err)}`);
         }
     }
@@ -2018,9 +2296,21 @@ function buildBatchFileName(tag, index, format) {
     return `${index + 1}_${safeName}.${ext}`;
 }
 
+function cloneBatchTag(tag) {
+    return {
+        ...tag,
+        icons: Array.isArray(tag.icons) ? tag.icons.map(icon => icon ? { ...icon } : null) : [null, null],
+        texts: Array.isArray(tag.texts) ? [...tag.texts] : ['', '']
+    };
+}
+
 async function runParallelBatchExport(tags, format, styleVal) {
-    const total = tags.length;
+    // Snapshot before workers start so edits/deletes during a long export do
+    // not alter payloads, filenames, or the number of requested files.
+    const snapshot = tags.map(cloneBatchTag);
+    const total = snapshot.length;
     const results = new Array(total);
+    const failures = [];
     const workerCount = Math.max(1, Math.min(total, getBatchConcurrency(format)));
     let nextIndex = 0;
     let completed = 0;
@@ -2029,15 +2319,31 @@ async function runParallelBatchExport(tags, format, styleVal) {
         while (true) {
             const i = nextIndex++;
             if (i >= total) return;
-            const tag = tags[i];
-            const blob = await getTagBlobForFormat(tag, format, styleVal);
-            results[i] = { filename: buildBatchFileName(tag, i, format), blob };
-            completed += 1;
-            setBatchExportStatus(`Exporting ${format.toUpperCase()} files... (${completed}/${total})`, 'info', true);
+            const tag = snapshot[i];
+            try {
+                const blob = await getTagBlobForFormat(tag, format, styleVal);
+                results[i] = { filename: buildBatchFileName(tag, i, format), blob };
+            } catch (error) {
+                failures.push({ index: i, tag, error });
+            } finally {
+                completed += 1;
+                setBatchExportStatus(`Exporting ${format.toUpperCase()} files... (${completed}/${total})`, 'info', true);
+            }
         }
     };
 
     await Promise.all(Array.from({ length: workerCount }, () => worker()));
+    if (failures.length) {
+        failures.sort((a, b) => a.index - b.index);
+        const details = failures.slice(0, 3).map(({ index, tag, error }) =>
+            `${index + 1}_${sanitizeFileName(tag.name || 'tag')}: ${error?.message || String(error)}`
+        );
+        const suffix = failures.length > 3 ? ` (+${failures.length - 3} more)` : '';
+        const batchError = new Error(`Batch ${format.toUpperCase()} export failed for ${failures.length} file${failures.length === 1 ? '' : 's'}: ${details.join(' | ')}${suffix}`);
+        batchError.failures = failures;
+        batchError.partialResults = results.filter(Boolean);
+        throw batchError;
+    }
     return results;
 }
 
@@ -2132,10 +2438,52 @@ function editTag(tagId) {
 
 function deleteTag(tagId) {
     if (confirm('Are you sure you want to delete this tag?')) {
-        state.tags = state.tags.filter(t => t.id !== tagId);
-        saveToStorage();
+        const nextTags = state.tags.filter(t => t.id !== tagId);
+        if (!saveToStorage(nextTags)) return;
+        _collectionRevision++;
+        state.tags = nextTags;
         renderDashboard();
     }
+}
+
+function clearAllTags() {
+    if (state.tags.length === 0 && _unreadStorageData === null) return;
+    const modal = document.getElementById('clearConfirmModal');
+    if (modal) {
+        const message = document.getElementById('clearConfirmMessage');
+        if (message) message.textContent = _unreadStorageData !== null && state.tags.length === 0
+            ? 'The saved collection is unreadable. Confirming permanently deletes that raw local backup and resets the collection. Export JSON first if you may need to recover it.'
+            : `This permanently deletes all ${state.tags.length} tags from this device, including tags outside the current search or page. JSON export is the recovery path after deletion.`;
+        showModal('clearConfirmModal');
+        return;
+    }
+    if (!confirm(`Clear all ${state.tags.length} tags from the list?`)) return;
+    executeClearAllTags();
+}
+
+function closeClearAllModal() {
+    hideModal('clearConfirmModal');
+}
+
+function confirmClearAll() {
+    closeClearAllModal();
+    executeClearAllTags();
+}
+
+function executeClearAllTags() {
+    // Advance before persistence so any pending Save that captured the old
+    // collection revision becomes stale and cannot resurrect labels.
+    _collectionRevision++;
+    _previewGeneration++;
+    _previewQueue = [];
+    if (!saveToStorage([], { allowUnreadRecoveryReset: true })) return false;
+    _unreadStorageData = null;
+    state.tags = [];
+    _collectionFilter = '';
+    _collectionPage = 1;
+    renderDashboard();
+    showNotice('All tags were permanently removed from this device.', 'success');
+    return true;
 }
 
 // ============================================
@@ -2143,7 +2491,8 @@ function deleteTag(tagId) {
 // ============================================
 
 async function generateSVGString(tagData, forceBlack = false) {
-    await ensureTextFontLoaded(120);
+    await ensureTextFontLoaded();
+    const fontCSS = await getEmbeddedFontCSS();
 
     const size = CONFIG.baseSizes[tagData.size];
     const leftConfig = CONFIG.leftLayouts[tagData.leftLayout];
@@ -2201,16 +2550,20 @@ async function generateSVGString(tagData, forceBlack = false) {
         // Text section (centered below)
         if (hasText) {
             const textY = topMargin + itemHeight + topGap;
-            const textHeight = itemHeight * textScale;
+            const rowGap = rightConfig.textCount === 2 ? topGap : 0;
+            const rowHeight = (itemHeight - rowGap) / rightConfig.textCount;
+            const textHeight = rowHeight * textScale;
             const availableTextWidth = width - (2 * margin);
-            const text = tagData.texts[0] || '';
-            if (text) {
+            for (let i = 0; i < rightConfig.textCount; i++) {
+                const text = tagData.texts[i] || '';
+                if (!text) continue;
+                const rowCenter = textY + i * (rowHeight + rowGap) + rowHeight / 2;
                 const fontSize = calculateFontSize(text, availableTextWidth, textHeight);
                 if (textAlign === 'left') {
                     const leftTextX = getVisualTextStartX(text, margin, fontSize);
-                    svgContent += createTextSVGElement(text, leftTextX, textY + itemHeight / 2, fontSize, 'start', contentColor);
+                    svgContent += createTextSVGElement(text, leftTextX, rowCenter, fontSize, 'start', contentColor);
                 } else {
-                    svgContent += createTextSVGElement(text, width / 2, textY + itemHeight / 2, fontSize, 'middle', contentColor);
+                    svgContent += createTextSVGElement(text, width / 2, rowCenter, fontSize, 'middle', contentColor);
                 }
             }
         }
@@ -2270,11 +2623,12 @@ async function generateSVGString(tagData, forceBlack = false) {
                 }
             } else {
                 // Two lines
-                const lineHeight = (availableHeight - gapBetween) / 2 * textScale;
+                const rowHeight = (availableHeight - gapBetween) / 2;
+                const lineHeight = rowHeight * textScale;
                 for (let i = 0; i < 2; i++) {
                     const text = tagData.texts[i] || '';
                     if (text) {
-                        const textY = margin + (i * (lineHeight + gapBetween)) + lineHeight / 2;
+                        const textY = margin + (i * (rowHeight + gapBetween)) + rowHeight / 2;
                         const fontSize = calculateFontSize(text, availableTextWidth, lineHeight);
                         if (textAlign === 'center') {
                             const centerTextX = textX + (availableTextWidth / 2);
@@ -2296,7 +2650,8 @@ async function generateSVGString(tagData, forceBlack = false) {
      height="${height}mm"
      viewBox="0 0 ${width} ${height}">
   <style>
-    text { font-family: "StickerText", "Bungee Outline", "Arial Black", Arial, sans-serif; font-weight: 400; }
+    ${fontCSS}
+    text { font-family: "StickerText", "Bungee", "Arial Black", Arial, sans-serif; font-weight: 400; }
   </style>
   ${svgContent}
 </svg>`;
@@ -2322,9 +2677,7 @@ let _iconIdCounter = 0;
 async function createIconSVGElement(svgPath, x, y, w, h) {
     // Try to fetch and embed the SVG content
     try {
-        const response = await fetch(buildIconUrl(svgPath, true), { cache: 'no-store' });
-        if (response.ok) {
-            let svgText = await response.text();
+        const svgText = await getIconSource(svgPath);
             const parser = new DOMParser();
             const doc = parser.parseFromString(svgText, 'image/svg+xml');
             const svgEl = doc.querySelector('svg');
@@ -2343,7 +2696,6 @@ async function createIconSVGElement(svgPath, x, y, w, h) {
                 // including masks, clips, defs, and non-zero viewBox origins.
                 return `<svg x="${x}" y="${y}" width="${w}" height="${h}" viewBox="${viewBox}" overflow="hidden">${innerContent}</svg>\n`;
             }
-        }
     } catch (e) {
         console.error('Error loading SVG:', e);
     }
@@ -2353,7 +2705,7 @@ async function createIconSVGElement(svgPath, x, y, w, h) {
 }
 
 const TEXT_FONT_WEIGHT = 400;
-const TEXT_FONT_FAMILY = '"StickerText", "Bungee Outline", "Arial Black", Arial, sans-serif';
+const TEXT_FONT_FAMILY = '"StickerText", "Bungee", "Arial Black", Arial, sans-serif';
 const TEXT_FONT_LOAD_SPEC = '400 16px "StickerText"';
 const SVG_TEXT_SCALE = 1.2;
 const TEXT_STROKE_RATIO = 0.04;
@@ -2362,16 +2714,33 @@ const TEXT_FIT_HEIGHT_CAP = 0.9;
 const _textMeasureCanvas = document.createElement('canvas');
 const _textMeasureCtx = _textMeasureCanvas.getContext('2d');
 let _textFontLoadPromise = null;
+let _embeddedFontPromise = null;
 
-async function ensureTextFontLoaded(maxWaitMs = 120) {
+function getEmbeddedFontCSS() {
+    if (!_embeddedFontPromise) {
+        _embeddedFontPromise = fetch('/assets/fonts/Bungee-Regular.ttf')
+            .then(response => {
+                if (!response.ok) throw new Error('The label font could not be loaded. Please reload and try again.');
+                return response.arrayBuffer();
+            }).then(buffer => {
+                const bytes = new Uint8Array(buffer);
+                let binary = '';
+                for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+                return `@font-face { font-family: StickerText; src: url(data:font/ttf;base64,${btoa(binary)}) format('truetype'); font-weight: 400; }`;
+            }).catch(error => {
+                _embeddedFontPromise = null;
+                throw error;
+            });
+    }
+    return _embeddedFontPromise;
+}
+
+async function ensureTextFontLoaded() {
     if (!document.fonts || !document.fonts.load) return;
     if (!_textFontLoadPromise) {
         _textFontLoadPromise = document.fonts.load(TEXT_FONT_LOAD_SPEC).catch(() => { });
     }
-    await Promise.race([
-        _textFontLoadPromise,
-        new Promise(resolve => setTimeout(resolve, maxWaitMs))
-    ]);
+    await _textFontLoadPromise;
 }
 
 function getTextMetrics(text, fontSize) {
@@ -2406,10 +2775,10 @@ function getVisualTextStartX(text, targetLeftX, fontSize) {
     return targetLeftX + metrics.left;
 }
 
-function createTextSVGElement(text, x, y, fontSize, anchor) {
+function createTextSVGElement(text, x, y, fontSize, anchor, color = 'black') {
     const svgFontSize = fontSize * SVG_TEXT_SCALE;
     const strokeWidth = Math.max(0.04, svgFontSize * TEXT_STROKE_RATIO);
-    return `<text x="${x}" y="${y}" font-size="${svgFontSize}" text-anchor="${anchor}" dominant-baseline="central" fill="black" stroke="black" stroke-width="${strokeWidth}" paint-order="stroke fill">${escapeXml(text)}</text>\n`;
+    return `<text x="${x}" y="${y}" font-size="${svgFontSize}" text-anchor="${anchor}" dominant-baseline="central" fill="${escapeXml(color)}" stroke="${escapeXml(color)}" stroke-width="${strokeWidth}" paint-order="stroke fill">${escapeXml(text)}</text>\n`;
 }
 
 function calculateFontSize(text, availableWidth, maxHeight) {
@@ -2473,13 +2842,11 @@ function openJSONExportModal(jsonText, fileName) {
     if (fileNameEl) fileNameEl.textContent = fileName;
     if (shareBtn) shareBtn.style.display = typeof navigator.share === 'function' ? '' : 'none';
 
-    const modal = document.getElementById('jsonExportModal');
-    if (modal) modal.classList.add('active');
+    showModal('jsonExportModal');
 }
 
 function closeJSONExportModal() {
-    const modal = document.getElementById('jsonExportModal');
-    if (modal) modal.classList.remove('active');
+    hideModal('jsonExportModal');
 }
 
 function downloadExportedJSON() {
@@ -2548,6 +2915,10 @@ async function copyExportedJSON() {
 
 async function exportTagsJSON() {
     try {
+        if (_unreadStorageData !== null) {
+            openJSONExportModal(_unreadStorageData, 'infinitygrid_recovery.json');
+            return;
+        }
         const portableTags = state.tags.map(tag => {
             const { preview, previewVersion, ...rest } = tag;
             return rest;
@@ -2571,51 +2942,55 @@ async function exportTagsJSON() {
 function openJSONImportModal() {
     const textarea = document.getElementById('jsonImportText');
     if (textarea) textarea.value = '';
-    const modal = document.getElementById('jsonImportModal');
-    if (modal) modal.classList.add('active');
+    showModal('jsonImportModal');
 }
 
 function closeJSONImportModal() {
-    const modal = document.getElementById('jsonImportModal');
-    if (modal) modal.classList.remove('active');
+    hideModal('jsonImportModal');
 }
 
 function importJSONString(jsonString) {
+    if (new Blob([jsonString]).size > MAX_IMPORT_BYTES) throw new Error('JSON backups must be smaller than 10 MB.');
     const json = JSON.parse(jsonString);
 
     let newTags = [];
-    let settings = null; // Keep for parsing, but won't be used
 
     if (Array.isArray(json)) {
         newTags = json;
-    } else if (json.tags && Array.isArray(json.tags)) {
+    } else if (json && Array.isArray(json.tags)) {
         newTags = json.tags;
-        settings = json.stlSettings; // Still parse if present, but ignore
     } else {
         throw new Error('Invalid JSON format: missing tags array');
     }
 
-    // if (settings) { // Removed STL settings import logic
-    //     localStorage.setItem('infinitygrid_stl_settings', JSON.stringify(settings));
-    // }
-
+    // Validate the complete backup before mutating or persisting the collection.
+    const validated = newTags.map((tag, index) => {
+        try { return normalizeTag(tag); }
+        catch (error) { throw new Error(`Tag ${index + 1}: ${error.message}`); }
+    });
     let addedCount = 0;
     const existingIds = new Set(state.tags.map(t => t.id));
+    const additions = [];
 
-    for (const tag of newTags) {
-        const normalizedTag = { ...tag };
-        delete normalizedTag.preview;
-        delete normalizedTag.previewVersion;
-
-        if (!normalizedTag.id) normalizedTag.id = generateId();
+    for (const normalizedTag of validated) {
         if (!existingIds.has(normalizedTag.id)) {
-            state.tags.unshift(normalizedTag);
+            additions.push(normalizedTag);
             existingIds.add(normalizedTag.id);
             addedCount++;
         }
     }
 
-    saveToStorage();
+    const nextTags = [...additions, ...state.tags];
+    const recoveryData = _unreadStorageData;
+    if (recoveryData !== null && !confirm('Replace unreadable saved data with this backup? Export the original JSON first if you need to keep it.')) {
+        throw new Error('Restore cancelled. Your original saved data is unchanged.');
+    }
+    _unreadStorageData = null;
+    if (!saveToStorage(nextTags)) {
+        _unreadStorageData = recoveryData;
+        throw new Error('The backup could not be saved on this device. No tags were imported.');
+    }
+    state.tags = nextTags;
     renderDashboard();
     return { addedCount, restoredSettings: false };
 }
@@ -2628,6 +3003,10 @@ function uploadImportJSONFile() {
     input.onchange = e => {
         const file = e.target.files[0];
         if (!file) return;
+        if (file.size > MAX_IMPORT_BYTES) {
+            showNotice('JSON backups must be smaller than 10 MB.', 'error');
+            return;
+        }
 
         const reader = new FileReader();
         reader.onload = event => {
@@ -2637,12 +3016,13 @@ function uploadImportJSONFile() {
                 if (textarea) textarea.value = text;
                 const result = importJSONString(text);
                 closeJSONImportModal();
-                alert(`Imported ${result.addedCount} new tags.`); // Removed restoredSettings from alert
+                showNotice(`Imported ${result.addedCount} new tags.`, 'success');
             } catch (err) {
                 console.error('Import error:', err);
-                alert('Failed to import JSON: ' + err.message);
+                showNotice('Failed to import JSON: ' + err.message, 'error');
             }
         };
+        reader.onerror = () => showNotice('This file could not be read. Try choosing it again.', 'error');
         reader.readAsText(file);
     };
 
@@ -2654,16 +3034,16 @@ function importPastedJSON() {
         const textarea = document.getElementById('jsonImportText');
         const text = (textarea ? textarea.value : '').trim();
         if (!text) {
-            alert('Paste JSON first.');
+            showNotice('Paste JSON first.', 'error');
             return;
         }
 
         const result = importJSONString(text);
         closeJSONImportModal();
-        alert(`Imported ${result.addedCount} new tags.`); // Removed restoredSettings from alert
+        showNotice(`Imported ${result.addedCount} new tags.`, 'success');
     } catch (err) {
         console.error('Import error:', err);
-        alert('Failed to import JSON: ' + err.message);
+        showNotice('Failed to import JSON: ' + err.message, 'error');
     }
 }
 
@@ -2671,14 +3051,94 @@ async function importTagsJSON() {
     openJSONImportModal();
 }
 
+function getIconSource(filename) {
+    const url = buildIconUrl(filename, true);
+    if (!_iconSourceCache.has(url)) {
+        const request = fetch(url).then(response => {
+            if (!response.ok) throw new Error(`Icon could not be loaded (HTTP ${response.status}).`);
+            return response.text();
+        }).catch(error => {
+            _iconSourceCache.delete(url);
+            throw error;
+        });
+        _iconSourceCache.set(url, request);
+    }
+    return _iconSourceCache.get(url);
+}
+
 // ============================================
 // INITIALIZATION
 // ============================================
+function hasUnsavedChanges() {
+    return document.getElementById('editorModal')?.classList.contains('active') &&
+        JSON.stringify(buildTagData()) !== _editorBaseline;
+}
+
+function syncModalAccessibility() {
+    const top = _modalStack.at(-1)?.modal;
+    document.querySelectorAll('body > .header, body > main, body > .skip-link').forEach(element => { element.inert = Boolean(top); });
+    _modalStack.forEach(({ modal }) => { modal.inert = modal !== top; });
+    document.body.classList.toggle('modal-open', Boolean(top));
+    document.body.style.overflow = top ? 'hidden' : '';
+}
+
+function showModal(id) {
+    const modal = document.getElementById(id);
+    if (!modal || _modalStack.some(entry => entry.modal === modal)) return;
+    _modalStack.push({ modal, opener: document.activeElement });
+    modal.classList.add('active');
+    syncModalAccessibility();
+    const focusTarget = id === 'clearConfirmModal'
+        ? modal.querySelector('#cancelClearAllBtn')
+        : modal.querySelector('input:not([type="range"]), textarea, select, button');
+    focusTarget?.focus();
+}
+
+function hideModal(id) {
+    const index = _modalStack.findIndex(entry => entry.modal.id === id);
+    if (index < 0) return;
+    const [{ modal, opener }] = _modalStack.splice(index, 1);
+    modal.classList.remove('active');
+    modal.inert = false;
+    syncModalAccessibility();
+    if (opener?.isConnected && !opener.closest('[inert]')) opener.focus();
+    else (id === 'slotEditorModal' ? document.querySelector('.zone-inline-actions button') : null)?.focus();
+    if (!document.activeElement || document.activeElement === document.body) {
+        (_modalStack.at(-1)?.modal.querySelector('button, input, select, textarea') || document.querySelector('.header-actions .btn-primary'))?.focus();
+    }
+}
+
+document.addEventListener('keydown', event => {
+    const modal = _modalStack.at(-1)?.modal;
+    if (!modal) return;
+    if (event.key === 'Escape') {
+        event.preventDefault();
+        ({ editorModal: closeEditor, slotEditorModal: cancelZoneEdit, jsonImportModal: closeJSONImportModal, jsonExportModal: closeJSONExportModal, clearConfirmModal: closeClearAllModal })[modal.id]?.();
+    } else if (event.key === 'Tab') {
+        const focusable = Array.from(modal.querySelectorAll('button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), a[href], [tabindex="0"]'))
+            .filter(element => element.getClientRects().length > 0);
+        const first = focusable[0], last = focusable.at(-1);
+        if (!first) { event.preventDefault(); return; }
+        if (event.shiftKey && (document.activeElement === first || !modal.contains(document.activeElement))) {
+            event.preventDefault(); last.focus();
+        } else if (!event.shiftKey && (document.activeElement === last || !modal.contains(document.activeElement))) {
+            event.preventDefault(); first.focus();
+        }
+    }
+});
+
+window.addEventListener('beforeunload', event => {
+    if (!hasUnsavedChanges()) return;
+    event.preventDefault();
+    event.returnValue = '';
+});
+
 async function init() {
     loadFromStorage();
-    await fetchIconsFromBackend();
     renderDashboard();
     updateStickyUIOffsets();
+    const result = await fetchIconsFromBackend();
+    if (!result.success) showNotice('Icons could not be loaded. You can edit text tags and use Refresh to retry.', 'error');
 }
 
 // Start the app
