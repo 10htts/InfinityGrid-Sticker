@@ -1,0 +1,316 @@
+/* Icon studio */
+
+/* ---------- Full-screen frame ---------- */
+.dialog.studio-dialog {
+    --studio-mark: #ff9d00; /* thin details, on black and on white */
+    --studio-line: #22b8e6; /* the first line of the nozzle */
+    --studio-film: rgb(150 226 255 / 30%);
+    width: 100%;
+    height: 100dvh;
+    max-height: none;
+    margin: 0;
+    border-radius: 0;
+}
+
+html:has(.studio-dialog[open]) { overflow: hidden; }
+
+.studio-dialog > .dialog-header { padding: 0.6rem 0.9rem 0.6rem 1.25rem; box-shadow: 0 1px 0 var(--line); }
+.studio-dialog > .dialog-header h2 { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.studio-header-actions { display: flex; align-items: center; gap: 0.25rem; }
+.studio-header-actions .btn { min-height: 40px; margin: 0 0.5rem; }
+
+.studio-dialog > .dialog-body {
+    display: grid;
+    grid-template: minmax(0, 1fr) / auto minmax(0, 1fr) 312px;
+    padding: 0;
+    overflow: hidden;
+}
+
+.studio-tools { display: flex; flex-direction: column; gap: 0.3rem; padding: 0.75rem 0.6rem; }
+.studio-tools .icon-btn { width: 44px; height: 44px; }
+.studio-tools .ui-icon { width: 23px; height: 23px; }
+.studio-tools-gap { flex: none; height: 1px; margin: 0.4rem 0.5rem; background: var(--line); }
+
+/* ---------- Canvas ---------- */
+.studio-work { position: relative; min-width: 0; overflow: hidden; background: var(--stage); }
+.studio-stage { position: absolute; inset: 0; touch-action: none; user-select: none; -webkit-user-select: none; }
+/* A ring around half the window only helps people who move with the Tab key. */
+.studio-stage:focus-visible { outline: none; }
+.is-keyed .studio-stage:focus-visible { outline: 3px solid var(--accent); outline-offset: -3px; }
+.studio-canvas, .studio-overlay { position: absolute; inset: 0; width: 100%; height: 100%; }
+
+/* The paper is always white, like the pictures of icons everywhere else. */
+.studio-paper {
+    --grid: rgb(22 26 34 / 7%);
+    --axis: rgb(22 26 34 / 16%);
+    position: absolute;
+    border-radius: 2px;
+    background:
+        linear-gradient(var(--axis) 0 0) center / 1px 100% no-repeat,
+        linear-gradient(var(--axis) 0 0) center / 100% 1px no-repeat,
+        linear-gradient(90deg, var(--grid) 1px, #0000 1px) 0 0 / 10% 100%,
+        linear-gradient(var(--grid) 1px, #0000 1px) 0 0 / 100% 10%,
+        #fff;
+    box-shadow: var(--shadow-2);
+}
+
+.is-empty .studio-paper { opacity: 0.4; }
+.studio-paper.is-light { background-color: #d5dae1; } /* white shapes would not show on white */
+
+.studio-overlay { --mark: #cc1a42; overflow: hidden; pointer-events: none; }
+.studio-overlay path, .studio-marquee { vector-effect: non-scaling-stroke; }
+.studio-edge, .studio-hole-edge, .studio-frame, .studio-guide { fill: none; stroke: var(--mark); }
+.studio-edge { stroke-width: 1.5; }
+.studio-hole-edge { stroke-width: 1.2; stroke-dasharray: 5 4; opacity: 0.55; }
+.studio-hole-edge.is-selected { stroke-width: 1.8; opacity: 1; }
+.studio-frame { stroke-width: 1; opacity: 0.7; }
+.studio-guide { stroke-width: 1; }
+.studio-handle, .studio-point, .studio-curve-handle { fill: #fff; stroke: var(--mark); stroke-width: 1.75; }
+.studio-point.is-chosen, .studio-curve-handle { fill: var(--mark); stroke: #fff; }
+.studio-marquee { fill: rgb(204 26 66 / 8%); stroke: var(--mark); stroke-width: 1; }
+.studio-brush { fill-opacity: 0.35; stroke: var(--mark); stroke-width: 1.5; }
+
+.studio-dialog.is-dropping .studio-work::after {
+    content: "Drop the picture here";
+    position: absolute;
+    inset: 1rem;
+    z-index: 3;
+    display: grid;
+    place-items: center;
+    border: 3px dashed var(--accent);
+    border-radius: var(--r-l);
+    background: color-mix(in srgb, var(--surface) 88%, transparent);
+    font-weight: 600;
+}
+
+.studio-view { position: absolute; right: 0.9rem; bottom: 0.9rem; padding: 3px; border-radius: var(--r-m); background: var(--surface); box-shadow: var(--shadow-1); }
+.studio-view-buttons, .studio-nozzle { display: flex; align-items: center; justify-content: space-between; }
+.studio-nozzle { gap: 0.4rem; padding: 3px 0.5rem 6px; color: var(--muted); font-size: 0.85rem; }
+.studio-nozzle[hidden] { display: none; }
+.studio-nozzle .segmented { flex: 1; }
+.studio-nozzle .segmented button { min-height: 34px; padding-inline: 0.3rem; }
+
+/* Above the print message and the view buttons. */
+.studio-dialog > .app-notice { bottom: calc(4.75rem + env(safe-area-inset-bottom)); }
+
+.studio-message {
+    position: absolute;
+    bottom: 1rem;
+    left: 1rem;
+    display: flex;
+    align-items: center;
+    gap: 0.75rem;
+    max-width: calc(100% - 20rem);
+    padding: 0.4rem 0.45rem 0.4rem 0.95rem;
+    border-radius: var(--r-m);
+    background: var(--surface);
+    box-shadow: var(--shadow-1);
+    font-size: 0.9rem;
+    line-height: 1.35;
+}
+
+.studio-message:empty { display: none; }
+.studio-message span { padding: 0.35rem 0; }
+.studio-message span::before { content: ""; display: inline-block; width: 0.7em; height: 0.7em; margin-right: 0.5em; border-radius: 3px; background: var(--studio-mark); }
+.studio-message span:only-child { padding-right: 0.5rem; }
+.studio-message .is-fine::before { background: var(--studio-line); }
+
+/* ---------- First screen ---------- */
+.studio-start {
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    display: grid;
+    justify-items: center;
+    gap: 1rem;
+    width: min(660px, calc(100% - 2rem));
+    max-height: calc(100% - 1rem);
+    padding: 1.75rem 1.5rem;
+    overflow-y: auto;
+    border-radius: var(--r-l);
+    background: var(--surface);
+    box-shadow: var(--shadow-2);
+    text-align: center;
+    transform: translate(-50%, -50%);
+}
+
+.studio-start h3 { font-size: 1.2rem; }
+.studio-start-main { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 0.6rem; }
+.studio-start-parts { display: grid; grid-template-columns: repeat(5, minmax(0, 104px)); justify-content: center; width: 100%; }
+.studio-draft { position: relative; flex: 0 0 100%; justify-self: center; }
+.studio-draft .tile { grid-template-columns: 64px 1fr; align-items: center; justify-items: start; gap: 0.9rem; margin: 0 auto; padding-right: 3.25rem; background: var(--sunken); font-size: 0.95rem; font-weight: 600; text-align: left; align-content: center; }
+.studio-draft .tile:hover { background: var(--hover); }
+.studio-draft .icon-btn { position: absolute; top: 50%; right: calc(50% - 150px); transform: translateY(-50%); }
+.studio-draft .tile { width: 300px; }
+
+/* ---------- Preview and settings ---------- */
+.studio-side { display: flex; flex-direction: column; min-height: 0; overflow-y: auto; box-shadow: -1px 0 0 var(--line); scrollbar-width: thin; scrollbar-gutter: stable; }
+.studio-preview { display: grid; justify-items: center; gap: 0.9rem; padding: 1.25rem 1rem; background: var(--sunken); }
+.studio-preview-large { width: 100%; }
+.studio-preview-real { display: flex; align-items: center; gap: 0.75rem; }
+.studio-preview-real .label-plate { --px: 1mm; width: 37.8mm; }
+.studio-preview canvas { display: block; width: 100%; height: 100%; }
+
+.studio-panel, .studio-panel-more { display: grid; align-content: start; gap: 0.9rem; }
+.studio-panel { padding: 1rem; }
+.studio-panel-title { display: flex; align-items: center; gap: 0.1rem; }
+.studio-panel-title h3 { flex: 1; min-width: 0; }
+.studio-panel .segmented button { min-height: 36px; padding-inline: 0.4rem; }
+.studio-panel .stepper button { width: 40px; height: 40px; }
+.studio-panel .check { align-items: center; font-size: 0.9rem; line-height: 1.35; }
+.studio-panel input[type="range"] { height: 30px; }
+.studio-sheet-toggle { display: none; }
+
+.studio-swatch { width: 15px; height: 15px; border: 2px solid currentColor; border-radius: 4px; background: currentColor; }
+.studio-swatch.is-hole { border-style: dashed; background: none; }
+
+.studio-size { display: grid; gap: 0.2rem; }
+.studio-size-dots { display: flex; justify-content: space-between; order: 1; }
+.studio-size-dots svg { width: 26px; height: 26px; fill: currentColor; }
+
+.studio-color-list { display: flex; flex-wrap: wrap; align-items: center; gap: 0.1rem; margin: 0 -3px; }
+.studio-color-list .chip { margin: 0 0.35rem 0 3px; }
+/* Round, so they are not taken for Solid and Hole. */
+.studio-color { position: relative; flex: none; width: 38px; height: 38px; padding: 4px; border: 2px solid transparent; border-radius: 50%; background: none; cursor: pointer; }
+.studio-color[aria-pressed="true"] { border-color: var(--accent); }
+.studio-color > span { display: grid; place-items: center; height: 100%; border-radius: 50%; box-shadow: inset 0 0 0 1px rgb(127 138 155 / 60%); }
+.studio-color .ui-icon { width: 16px; height: 16px; }
+.studio-color input { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; }
+.studio-color:has(input:focus-visible) { outline: 3px solid var(--accent); outline-offset: 1px; }
+.studio-list-color { width: 12px; height: 12px; border-radius: 50%; box-shadow: inset 0 0 0 1px rgb(127 138 155 / 60%); }
+
+.studio-actions { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 0.15rem; }
+.studio-action { gap: 0.25rem; padding: 0.55rem 0.1rem; font-size: 0.75rem; }
+
+.studio-panel summary { min-height: 36px; padding-top: 0.35rem; color: var(--muted); font-size: 0.9rem; font-weight: 500; cursor: pointer; }
+.studio-panel summary:hover { color: var(--text); }
+.studio-exact { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0.6rem; margin: 0.4rem 0 0.6rem; }
+.studio-exact input { min-height: 40px; padding-inline: 0.6rem; }
+.studio-list .btn { display: flex; justify-content: space-between; width: 100%; min-height: 40px; font-weight: 500; }
+.studio-list .btn[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); }
+
+.studio-help { display: grid; gap: 0.6rem; margin: 0; }
+.studio-help div { display: flex; justify-content: space-between; gap: 1rem; }
+.studio-help dd { margin: 0; color: var(--muted); text-align: right; }
+
+/* The library's own way into the studio makes no sense inside it. */
+.studio-picker .icon-tile-draw { display: none; }
+.studio-picker { height: min(760px, calc(100dvh - 2rem)); }
+.studio-picker .icon-grid { max-height: none; }
+
+/* ---------- Saving ---------- */
+.studio-save .dialog-body { display: grid; gap: 1.1rem; }
+.studio-save-top { display: grid; grid-template-columns: 148px 1fr; gap: 1.25rem; }
+.studio-save-top .tile-picture { align-self: start; }
+.studio-words { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem; }
+.studio-word-list { display: contents; }
+.studio-words .chip .ui-icon { width: 14px; height: 14px; }
+.studio-words input[type="text"] { flex: 1 1 12rem; width: auto; }
+/* On phones there is only room for it here, elsewhere it is beside the colours. */
+.studio-save .studio-filament { display: none; }
+
+/* ---------- Narrow windows ---------- */
+@media (max-width: 1100px) {
+    .studio-dialog > .dialog-body { grid-template-columns: auto minmax(0, 1fr) 272px; }
+    /* Beside the view buttons it would be a column of single words. */
+    .studio-message { right: 0.9rem; bottom: 4.6rem; left: 0.9rem; justify-content: space-between; max-width: none; }
+    /* Good news is not worth covering the drawing for. */
+    .studio-message:has(.is-fine) { display: none; }
+}
+
+@media (min-width: 721px) and (max-width: 1100px) {
+    .studio-dialog > .app-notice { bottom: 9.5rem; }
+    .studio-dialog:has(.studio-nozzle:not([hidden])) .studio-message { bottom: 7.6rem; }
+    .studio-dialog:has(.studio-nozzle:not([hidden])) > .app-notice { bottom: 12.5rem; }
+}
+
+/* ---------- Phones: tools below, settings in a sheet ---------- */
+@media (max-width: 720px) {
+    .studio-dialog > .dialog-header { gap: 0.25rem; padding: 0.4rem 0.4rem 0.4rem 1rem; }
+    .studio-dialog > .dialog-header h2 { font-size: 1.05rem; }
+    .studio-header-actions .btn { margin: 0 0.25rem; }
+    .studio-dialog .icon-btn { width: 44px; height: 44px; }
+
+    .studio-dialog > .dialog-body { grid-template: "work" minmax(0, 1fr) "tools" auto / minmax(0, 1fr); }
+    .studio-work { grid-area: work; }
+
+    .studio-tools {
+        flex-direction: row;
+        grid-area: tools;
+        justify-content: space-between;
+        gap: 0;
+        padding: 0.35rem 0.4rem calc(0.35rem + env(safe-area-inset-bottom));
+        box-shadow: 0 -1px 0 var(--line);
+    }
+
+    .studio-tools-gap { display: none; }
+
+    .studio-side { display: contents; }
+
+    .studio-preview {
+        grid-area: work;
+        place-self: start;
+        z-index: 1;
+        margin: 0.6rem;
+        padding: 0;
+        background: none;
+        pointer-events: none;
+    }
+
+    .studio-preview-large, .studio-preview-real .hint { display: none; }
+
+    .studio-panel {
+        grid-area: work;
+        align-self: end;
+        z-index: 2;
+        max-height: 100%;
+        padding: 0.6rem 0.9rem 0.8rem;
+        overflow-y: auto;
+        border-radius: var(--r-l) var(--r-l) 0 0;
+        background: var(--surface);
+        box-shadow: var(--shadow-2);
+        gap: 0.6rem;
+    }
+
+    .studio-panel.is-open { height: 46dvh; }
+
+    /* The settings of a tool stay low enough to leave the canvas alone. */
+    .studio-tool-title, .studio-colors .field-label, .studio-colors .studio-filament { display: none; }
+    .studio-save .studio-filament { display: block; }
+    .studio-size { grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 0.75rem; }
+    .studio-size-dots { order: 0; margin-left: -0.6rem; }
+    .studio-size .icon-btn { width: 40px; }
+    .studio-size .field { gap: 0; }
+    .studio-color-list { flex-wrap: nowrap; margin: -4px -0.9rem; padding: 4px 0.9rem; overflow-x: auto; scrollbar-width: none; }
+    .studio-color-list .chip { flex: none; margin-left: 0; }
+    .studio-color { width: 42px; height: 42px; }
+    .studio-panel .segmented button { min-height: 42px; }
+    .studio-panel-more { padding-top: 0.3rem; }
+    .studio-panel-more[data-closed] { display: none; }
+    .studio-sheet-toggle { display: inline-grid; }
+    .studio-sheet-toggle .ui-icon { transition: transform 0.15s var(--ease); }
+    .studio-sheet-toggle[aria-expanded="true"] .ui-icon { transform: rotate(180deg); }
+    .studio-panel input[type="range"] { height: 40px; }
+
+    /* Two cards, because the preview leaves less room beside it than the nozzle needs. */
+    .studio-view { top: 0.5rem; right: 0.5rem; bottom: auto; display: flex; flex-direction: column-reverse; align-items: flex-end; gap: 4px; padding: 0; background: none; box-shadow: none; }
+    .studio-view-buttons, .studio-nozzle { padding: 3px; border-radius: var(--r-m); background: var(--surface); box-shadow: var(--shadow-1); }
+    .studio-nozzle { padding-inline: 0.6rem; }
+    .studio-view [data-action="zoomIn"], .studio-view [data-action="zoomOut"] { display: none; }
+    .studio-message { right: 0.6rem; bottom: calc(var(--sheet, 0px) + 0.6rem); left: 0.6rem; justify-content: space-between; max-width: none; }
+    .is-covered .studio-message { display: none; }
+    .studio-desktop-hint { display: none; }
+
+    /* There is nothing to preview or to view yet, and the card needs the room. */
+    .studio-dialog:has(.studio-start:not([hidden])) :is(.studio-preview, .studio-view) { display: none; }
+    .studio-start { padding: 1.25rem 0.75rem; }
+    .studio-start-main { display: grid; justify-items: stretch; width: 100%; max-width: 320px; }
+    .studio-start-parts { grid-template-columns: repeat(3, minmax(0, 104px)); }
+
+    .studio-save-top { grid-template-columns: 92px 1fr; gap: 0.9rem; }
+    .studio-exact { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+@media (max-width: 350px) {
+    .studio-view [data-action="help"] { display: none; }
+}

@@ -25,7 +25,7 @@ jobs:
         run: python -m pip install -r requirements-dev.txt
       - name: Check JavaScript and frontend regressions
         run: |
-          node --check assets/js/app.js
+          for file in assets/js/*.js; do node --check "$file"; done
           node --test tests/frontend-*.test.cjs
-      - name: Check API and CAD round trips
+      - name: Check the server and read exported files back
         run: python -m unittest discover -s tests -v

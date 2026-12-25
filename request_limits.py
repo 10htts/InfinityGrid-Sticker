@@ -1,54 +1,67 @@
-"""Request body and export admission limits for the self-hosted ASGI app.
+"""Who is asking, how often they may, and how much they may send.
 
-The middleware reads an HTTP request body into a bounded in-memory buffer before
-calling the application.  This keeps a chunked multipart upload from reaching
-Starlette's multipart parser (and its temporary-file handling) first.  A body is
-replayed through a small ASGI ``receive`` wrapper after it has passed the limit.
+``RequestLimitsMiddleware`` reads a request body into bounded memory before the
+application sees any of it. ``RateLimiter`` is a token bucket held in memory, so
+its counts belong to this one process.
 
-Defaults are deliberately tied to the route's 2 MiB SVG limit plus 64 KiB for
-multipart framing and form fields:
-
-``INFINITYGRID_MAX_REQUEST_BYTES``
-    Positive integer byte limit.  Defaults to 2,162,688 bytes (2 MiB + 64 KiB).
-``INFINITYGRID_EXPORT_RATE_PER_MINUTE``
-    Positive decimal token refill rate.  Defaults to 12 exports per minute.
-    ``0``, ``off``, ``disabled``, ``none`` or ``false`` explicitly disable the
-    export admission limiter.
-``INFINITYGRID_EXPORT_BURST``
-    Positive integer number of immediately available export tokens.  Defaults
-    to 8 and is ignored when the rate limiter is disabled.
-``INFINITYGRID_EXPORT_RATE_MAX_KEYS``
-    Positive integer maximum number of peer buckets retained in one process.
-    Defaults to 1024; the least recently used bucket is evicted at capacity.
-
-The rate limiter is intentionally process-local.  A multi-worker deployment
-needs a shared proxy or shared store if one global rate budget is required.
-Peer identity is taken only from the ASGI ``scope['client']`` tuple.  Forwarded
-headers are not trusted; a reverse proxy therefore shares one conservative
-bucket when it presents one direct peer address.
+``INFINITYGRID_CLIENT_IP_HEADER``
+    The header in which a trusted reverse proxy reports the visitor's address,
+    such as ``CF-Connecting-IP``. Unset by default. It is used for rate limits
+    only. Set it only if visitors cannot reach the app directly, because they
+    could otherwise invent addresses.
 """
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
+import ipaddress
 import json
 import math
 import os
 import re
+import secrets
+import threading
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Iterable, Mapping, MutableMapping
 
 
-DEFAULT_MAX_SVG_BYTES = 2 * 1024 * 1024
-DEFAULT_MULTIPART_OVERHEAD_BYTES = 64 * 1024
-DEFAULT_MAX_REQUEST_BYTES = DEFAULT_MAX_SVG_BYTES + DEFAULT_MULTIPART_OVERHEAD_BYTES
-DEFAULT_EXPORT_RATE_PER_MINUTE = 12.0
-DEFAULT_EXPORT_BURST = 8
-DEFAULT_EXPORT_RATE_MAX_KEYS = 1024
-EXPORT_PATHS = frozenset({"/api/export_step", "/api/export_3mf"})
-_DECIMAL_BYTES = re.compile(rb"^[0-9]+$")
-_DISABLED_VALUES = frozenset({"0", "off", "disabled", "none", "false"})
+# Request bodies in bytes, for the paths that need more than the last one.
+ROUTE_BODY_LIMITS = {
+    "/api/community/icons": 320 * 1024,
+    "/api/community/sets": 1024 * 1024,
+    "/api/sync": 2 * 1024 * 1024,
+}
+OTHER_BODY_LIMIT = 8 * 1024
+# A body has these seconds, and more as it arrives at this speed at least.
+BODY_SECONDS = 10.0
+BODY_BYTES_PER_SECOND = 32 * 1024
+# How many one visitor may send at a time, and how much of all large ones may be in
+# memory. Counting what has arrived means that nobody blocks others by stalling.
+MAX_VISITOR_BODIES = 4
+MAX_ARRIVING_BYTES = 16 * 1024 * 1024
+# JSON costs memory per value rather than per byte: 2 MB of "{}," took ten
+# concurrent requests past 1 GB. A 2 MB collection of ordinary labels holds
+# about 120,000 of "{", "[" and "," outside strings, so this is twice that.
+MAX_JSON_STRUCTURE = 250_000
+# Only one body above this size is parsed and handled at a time.
+LARGE_BODY_BYTES = 64 * 1024
+LARGE_BODY_WAIT_SECONDS = 5.0
+VISITOR_LARGE_PER_MINUTE = 30
+VISITOR_KEYS = 4096
+# The scope entry that says a request came through the owner door (server.py).
+OWNER = "infinitygrid.owner"
+
+_HEADER_NAME = re.compile(r"[A-Za-z0-9-]{1,64}")
+_JSON_STRING = re.compile(rb'"(?:[^"\\]++|\\.)*+"?', re.DOTALL)
+_DECIMAL_BYTES = re.compile(rb"[0-9]{1,18}")
+# Per process, so that stored client keys cannot be matched to addresses later.
+_CLIENT_SALT = secrets.token_bytes(16)
+_LOCAL_NETWORKS = tuple(map(ipaddress.ip_network, (
+    "127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16",
+    "::1/128", "fc00::/7", "fe80::/10")))
 
 Scope = MutableMapping[str, Any]
 Message = MutableMapping[str, Any]
@@ -57,115 +70,62 @@ Send = Callable[[Message], Awaitable[None]]
 ASGIApp = Callable[[Scope, Receive, Send], Awaitable[None]]
 
 
-class RequestLimitConfigurationError(ValueError):
-    """Raised when a limit environment variable has an invalid value."""
+# --- Settings -----------------------------------------------------------------
+
+def positive_int(name: str, default: int) -> int:
+    value = os.environ.get(name, "").strip() or str(default)
+    if not value.isdecimal() or len(value) > 9 or int(value) <= 0:
+        raise ValueError(f"{name} must be a whole number above 0")
+    return int(value)
 
 
-def _env(name: str) -> str | None:
-    value = os.environ.get(name)
-    return value.strip() if value is not None else None
+def client_ip_header() -> str:
+    value = os.environ.get("INFINITYGRID_CLIENT_IP_HEADER", "").strip()
+    if value and not _HEADER_NAME.fullmatch(value):
+        raise ValueError("INFINITYGRID_CLIENT_IP_HEADER must be a header name")
+    return value.lower()
 
 
-def _positive_int(name: str, default: int) -> int:
-    value = _env(name)
-    if value is None:
-        return default
-    if not value.isdecimal():
-        raise RequestLimitConfigurationError(f"{name} must be a positive integer")
+# --- Who is asking ------------------------------------------------------------
+
+def is_local_address(text: str) -> bool:
+    """Loopback, private or link-local: nobody on the internet has such an address."""
     try:
-        parsed = int(value)
+        address = ipaddress.ip_address(text)
     except ValueError:
-        raise RequestLimitConfigurationError(f"{name} must be a positive integer") from None
-    if parsed <= 0:
-        raise RequestLimitConfigurationError(f"{name} must be a positive integer")
-    return parsed
-
-
-def _positive_float(name: str, default: float) -> float:
-    value = _env(name)
-    if value is None:
-        return default
-    try:
-        parsed = float(value)
-    except ValueError:
-        parsed = 0.0
-    if not math.isfinite(parsed) or parsed <= 0:
-        raise RequestLimitConfigurationError(f"{name} must be a positive number")
-    return parsed
-
-
-def _rate_from_env() -> float | None:
-    value = _env("INFINITYGRID_EXPORT_RATE_PER_MINUTE")
-    if value is None:
-        return DEFAULT_EXPORT_RATE_PER_MINUTE
-    if value.lower() in _DISABLED_VALUES:
-        return None
-    return _positive_float("INFINITYGRID_EXPORT_RATE_PER_MINUTE", DEFAULT_EXPORT_RATE_PER_MINUTE)
-
-
-@dataclass(frozen=True)
-class RequestLimitSettings:
-    """Validated settings consumed by :class:`RequestLimitsMiddleware`."""
-
-    max_request_bytes: int = DEFAULT_MAX_REQUEST_BYTES
-    export_rate_per_minute: float | None = DEFAULT_EXPORT_RATE_PER_MINUTE
-    export_burst: int = DEFAULT_EXPORT_BURST
-    export_rate_max_keys: int = DEFAULT_EXPORT_RATE_MAX_KEYS
-
-    @classmethod
-    def from_env(cls) -> "RequestLimitSettings":
-        rate = _rate_from_env()
-        # A disabled limiter has no bucket, so its burst and key-cap settings
-        # are intentionally ignored (including malformed values).
-        burst = (
-            _positive_int("INFINITYGRID_EXPORT_BURST", DEFAULT_EXPORT_BURST)
-            if rate is not None
-            else DEFAULT_EXPORT_BURST
-        )
-        return cls(
-            max_request_bytes=_positive_int("INFINITYGRID_MAX_REQUEST_BYTES", DEFAULT_MAX_REQUEST_BYTES),
-            export_rate_per_minute=rate,
-            export_burst=burst,
-            export_rate_max_keys=_positive_int(
-                "INFINITYGRID_EXPORT_RATE_MAX_KEYS", DEFAULT_EXPORT_RATE_MAX_KEYS
-            ),
-        )
+        return False
+    address = getattr(address, "ipv4_mapped", None) or address
+    return any(address in network for network in _LOCAL_NETWORKS)
 
 
 def _header_values(headers: Iterable[tuple[bytes, bytes]], name: bytes) -> list[bytes]:
     return [value.strip() for key, value in headers if key.lower() == name]
 
 
-def _declared_content_length(headers: Iterable[tuple[bytes, bytes]]) -> tuple[int | None, str | None]:
-    """Return a strict Content-Length value and an optional validation error."""
+def client_key(scope: Mapping[str, Any], header: str) -> str | None:
+    """A salted hash of the visitor's address, or None for who has no limit of their own.
 
-    values = _header_values(headers, b"content-length")
-    if not values:
-        return None, None
-    parsed: list[int] = []
-    for value in values:
-        # Comma-separated duplicate values are legal only when every value agrees.
-        for item in value.split(b","):
-            item = item.strip()
-            if not _DECIMAL_BYTES.fullmatch(item):
-                return None, "Malformed Content-Length header."
-            try:
-                parsed.append(int(item))
-            except ValueError:
-                return None, "Malformed Content-Length header."
-    if not parsed or len(set(parsed)) != 1:
-        return None, "Conflicting Content-Length headers."
-    return parsed[0], None
+    That is the owner, and everybody when no header is set: behind a proxy they
+    would all look like one visitor. The last entry of the header is used, the one
+    added by the nearest proxy. Anybody can have a whole IPv6 /48, so it is one visitor.
+    """
+    if not header or scope.get(OWNER):
+        return None
+    address = str((scope.get("client") or ("unknown",))[0])
+    values = _header_values(scope.get("headers", ()), header.lower().encode("ascii"))
+    if values:
+        try:
+            parsed = ipaddress.ip_address(values[-1].split(b",")[-1].strip().decode("ascii"))
+        except (UnicodeDecodeError, ValueError):
+            pass
+        else:
+            if parsed.version == 6:
+                parsed = ipaddress.ip_network((parsed, 48), strict=False).network_address
+            address = str(parsed)
+    return hashlib.sha256(_CLIENT_SALT + address.encode("utf-8")).hexdigest()
 
 
-def _peer_key(scope: Mapping[str, Any]) -> str:
-    client = scope.get("client")
-    if isinstance(client, (tuple, list)) and client:
-        # Do not stringify the port: all connections from the same direct peer
-        # share a bucket, including connections forwarded by one proxy.
-        return str(client[0])
-    return "<unknown-peer>"
-
+# --- How often ----------------------------------------------------------------
 
 @dataclass
 class _Bucket:
@@ -173,199 +133,221 @@ class _Bucket:
     updated_at: float
 
 
-class ExportRateLimiter:
-    """A bounded, event-loop-local monotonic token bucket keyed by peer IP."""
+class RateLimiter:
+    """Token buckets by key; the least recently used one goes at ``max_keys``."""
 
-    def __init__(
-        self,
-        rate_per_minute: float | None = DEFAULT_EXPORT_RATE_PER_MINUTE,
-        burst: int = DEFAULT_EXPORT_BURST,
-        max_keys: int = DEFAULT_EXPORT_RATE_MAX_KEYS,
-        *,
-        clock: Callable[[], float] = time.monotonic,
-    ) -> None:
-        if rate_per_minute is not None and (not math.isfinite(rate_per_minute) or rate_per_minute <= 0):
-            raise ValueError("rate_per_minute must be positive or None")
-        if burst <= 0 or max_keys <= 0:
-            raise ValueError("burst and max_keys must be positive")
-        self.rate_per_second = rate_per_minute / 60.0 if rate_per_minute is not None else None
+    def __init__(self, rate_per_minute: float, burst: int, max_keys: int = 1,
+                 *, clock: Callable[[], float] = time.monotonic) -> None:
+        self.rate_per_second = rate_per_minute / 60.0
         self.burst = burst
         self.max_keys = max_keys
         self._clock = clock
+        self._lock = threading.Lock()
         self._buckets: OrderedDict[str, _Bucket] = OrderedDict()
 
-    @property
-    def enabled(self) -> bool:
-        return self.rate_per_second is not None
+    def admit(self, key: str) -> int | None:
+        """Take one token; when there is none, return the seconds to wait."""
+        with self._lock:
+            now = self._clock()
+            bucket = self._buckets.get(key)
+            if bucket is None:
+                while len(self._buckets) >= self.max_keys:
+                    self._buckets.popitem(last=False)
+                bucket = self._buckets[key] = _Bucket(tokens=float(self.burst), updated_at=now)
+            else:
+                elapsed = max(0.0, now - bucket.updated_at)
+                bucket.tokens = min(float(self.burst), bucket.tokens + elapsed * self.rate_per_second)
+                bucket.updated_at = now
+                self._buckets.move_to_end(key)
+            if bucket.tokens >= 1.0:
+                bucket.tokens -= 1.0
+                return None
+            return max(1, math.ceil((1.0 - bucket.tokens) / self.rate_per_second))
 
-    @property
-    def bucket_count(self) -> int:
-        return len(self._buckets)
 
-    def admit(self, peer: str) -> int | None:
-        """Consume one token; return integer Retry-After seconds when denied."""
+class DailyLimiter:
+    """So many for each key and UTC day; the oldest key goes at ``max_keys``."""
 
-        if self.rate_per_second is None:
+    def __init__(self, per_day: int, max_keys: int) -> None:
+        self.per_day = per_day
+        self.max_keys = max_keys
+        self._lock = threading.Lock()
+        self._day = 0
+        self._used: OrderedDict[str, int] = OrderedDict()
+
+    def admit(self, key: str) -> int | None:
+        """Count one; when the day's share is used up, return the seconds to wait."""
+        with self._lock:
+            now = int(time.time())
+            if now // 86400 != self._day:
+                self._day = now // 86400
+                self._used.clear()
+            used = self._used.get(key, 0)
+            if used >= self.per_day:
+                return 86400 - now % 86400
+            if not used and len(self._used) >= self.max_keys:
+                self._used.popitem(last=False)
+            self._used[key] = used + 1
             return None
-        now = self._clock()
-        bucket = self._buckets.get(peer)
-        if bucket is None:
-            while len(self._buckets) >= self.max_keys:
-                self._buckets.popitem(last=False)
-            bucket = _Bucket(tokens=float(self.burst), updated_at=now)
-            self._buckets[peer] = bucket
-        else:
-            elapsed = max(0.0, now - bucket.updated_at)
-            bucket.tokens = min(float(self.burst), bucket.tokens + elapsed * self.rate_per_second)
-            bucket.updated_at = now
-            self._buckets.move_to_end(peer)
-        if bucket.tokens >= 1.0:
-            bucket.tokens -= 1.0
-            return None
-        wait_seconds = (1.0 - bucket.tokens) / self.rate_per_second
-        return max(1, math.ceil(wait_seconds))
 
 
-def _json_response(status: int, detail: str, *, retry_after: int | None = None) -> list[Message]:
-    body = json.dumps({"detail": detail}, separators=(",", ":")).encode("utf-8")
-    headers = [
-        (b"content-type", b"application/json"),
-        (b"content-length", str(len(body)).encode("ascii")),
-    ]
-    if retry_after is not None:
-        headers.append((b"retry-after", str(retry_after).encode("ascii")))
-    return [
-        {"type": "http.response.start", "status": status, "headers": headers},
-        {"type": "http.response.body", "body": body, "more_body": False},
-    ]
+# --- How much -----------------------------------------------------------------
+
+def _declared_length(headers: Iterable[tuple[bytes, bytes]]) -> tuple[int | None, bool]:
+    """The Content-Length, and whether the header makes sense."""
+    items = {item.strip() for value in _header_values(headers, b"content-length") for item in value.split(b",")}
+    if not items:
+        return None, True
+    if len(items) > 1 or not _DECIMAL_BYTES.fullmatch(next(iter(items))):
+        return None, False
+    return int(items.pop()), True
+
+
+def _json_structure(body: bytes) -> int:
+    """Count ``{``, ``[`` and ``,`` outside strings, without parsing."""
+    def count(data):
+        return data.count(b"{") + data.count(b"[") + data.count(b",")
+
+    total = count(body)
+    # Strings (icon outlines are full of commas) only matter when it is close.
+    return total if total <= MAX_JSON_STRUCTURE else count(_JSON_STRING.sub(b"", body))
+
+
+class _Rejected(Exception):
+    def __init__(self, status: int, detail: str, retry_after: int | None = None) -> None:
+        self.status, self.detail, self.retry_after = status, detail, retry_after
+
+
+def _busy() -> _Rejected:
+    return _Rejected(503, "The server is busy. Please try again in a moment.", 2)
+
+
+async def send_json(send: Send, status: int, detail: str, headers: Iterable[tuple[bytes, bytes]] = ()) -> None:
+    """A complete answer from outside the application."""
+    body = json.dumps({"detail": detail}).encode("ascii")
+    await send({"type": "http.response.start", "status": status, "headers": [
+        (b"content-type", b"application/json"), (b"content-length", str(len(body)).encode("ascii")), *headers]})
+    await send({"type": "http.response.body", "body": body})
+
+
+class _LargeBodySlot:
+    """The one place for a large body. ``release`` may be called more than once."""
+
+    # A flag rather than an asyncio primitive: those are tied to one loop.
+    busy = False
+
+    async def take(self) -> Callable[[], None]:
+        deadline = time.monotonic() + LARGE_BODY_WAIT_SECONDS
+        while self.busy:
+            if time.monotonic() >= deadline:
+                raise _busy()
+            await asyncio.sleep(0.02)
+        self.busy = holding = True
+
+        def release() -> None:
+            nonlocal holding
+            if holding:
+                holding = self.busy = False
+
+        return release
 
 
 class RequestLimitsMiddleware:
-    """Buffer and validate request bodies, then apply export admission limits."""
+    """Read and check a whole request body before the application sees it."""
 
-    def __init__(
-        self,
-        app: ASGIApp,
-        *,
-        max_request_bytes: int = DEFAULT_MAX_REQUEST_BYTES,
-        export_rate_per_minute: float | None = DEFAULT_EXPORT_RATE_PER_MINUTE,
-        export_burst: int = DEFAULT_EXPORT_BURST,
-        export_rate_max_keys: int = DEFAULT_EXPORT_RATE_MAX_KEYS,
-        limiter: ExportRateLimiter | None = None,
-    ) -> None:
-        if max_request_bytes <= 0:
-            raise ValueError("max_request_bytes must be positive")
+    def __init__(self, app: ASGIApp, client_ip_header: str = "") -> None:
         self.app = app
-        self.max_request_bytes = max_request_bytes
-        self.limiter = limiter or ExportRateLimiter(
-            rate_per_minute=export_rate_per_minute,
-            burst=export_burst,
-            max_keys=export_rate_max_keys,
-        )
+        self.client_ip_header = client_ip_header
+        self._arriving: dict[int, tuple[str | None, bytearray]] = {}
+        self._large = _LargeBodySlot()
+        self._large_limiter = RateLimiter(VISITOR_LARGE_PER_MINUTE, VISITOR_LARGE_PER_MINUTE, VISITOR_KEYS)
 
-    @classmethod
-    def from_env(cls, app: ASGIApp) -> "RequestLimitsMiddleware":
-        settings = RequestLimitSettings.from_env()
-        return cls(
-            app,
-            max_request_bytes=settings.max_request_bytes,
-            export_rate_per_minute=settings.export_rate_per_minute,
-            export_burst=settings.export_burst,
-            export_rate_max_keys=settings.export_rate_max_keys,
-        )
+    def _arriving_large(self) -> int:
+        return sum(len(body) for _, body in self._arriving.values() if len(body) > LARGE_BODY_BYTES)
+
+    async def _read(self, scope: Scope, receive: Receive, body: bytearray, limit: int) -> bool:
+        """Fill ``body``. False means that the visitor has gone."""
+        started = time.monotonic()
+        more = True
+        while more:
+            deadline = started + BODY_SECONDS + len(body) / BODY_BYTES_PER_SECOND
+            try:
+                message = await asyncio.wait_for(receive(), max(0.0, deadline - time.monotonic()))
+            except asyncio.TimeoutError:
+                raise _Rejected(408, "The upload took too long.") from None
+            if message["type"] != "http.request":
+                return False
+            body += message.get("body", b"")
+            if len(body) > limit:
+                raise _Rejected(413, "The request is too large.")
+            # Strangers never keep the owner from sending.
+            if len(body) > LARGE_BODY_BYTES and not scope.get(OWNER) and self._arriving_large() > MAX_ARRIVING_BYTES:
+                raise _busy()
+            more = message.get("more_body", False)
+        return True
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope.get("type") != "http":
+        if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
+        limit = ROUTE_BODY_LIMITS.get(scope["path"].rstrip("/"), OTHER_BODY_LIMIT)
+        length, valid = _declared_length(scope["headers"])
+        release: Callable[[], None] | None = None
 
-        method = str(scope.get("method", "")).upper()
-        path = scope.get("path", "")
-        declared_length, length_error = _declared_content_length(scope.get("headers", ()))
-        if length_error is not None:
-            for message in _json_response(400, length_error):
+        try:
+            if not valid:
+                raise _Rejected(400, "Malformed Content-Length header.")
+            if length is not None and length > limit:
+                raise _Rejected(413, "The request is too large.")
+            if not length and not _header_values(scope["headers"], b"transfer-encoding"):
+                await self.app(scope, receive, send)  # no body
+                return
+            visitor = client_key(scope, self.client_ip_header)
+            if visitor and sum(other == visitor for other, _ in self._arriving.values()) >= MAX_VISITOR_BODIES:
+                raise _Rejected(429, "You are sending too much at once. Please try again in a moment.", 2)
+            arriving = bytearray()
+            self._arriving[id(arriving)] = visitor, arriving
+            try:
+                if not await self._read(scope, receive, arriving, limit):
+                    return
+                if length is not None and length != len(arriving):
+                    raise _Rejected(400, "Content-Length does not match the request body.")
+                if len(arriving) > LARGE_BODY_BYTES:
+                    if visitor and (wait := self._large_limiter.admit(visitor)):
+                        raise _Rejected(429, "You are sending a lot. Please try again in a moment.", wait)
+                    release = await self._large.take()
+            finally:
+                del self._arriving[id(arriving)]
+            body: bytes | None = bytes(arriving)
+            del arriving
+            # A NUL means UTF-16 or UTF-32, which would hide the structure.
+            if b"\x00" in body:
+                raise _Rejected(400, "JSON must be UTF-8.")
+            if _json_structure(body) > MAX_JSON_STRUCTURE:
+                raise _Rejected(413, "The request has too many items.")
+
+            async def replay() -> Message:
+                nonlocal body
+                if body is None:
+                    # Later calls wait for the visitor to disconnect.
+                    return await receive()
+                message = {"type": "http.request", "body": body, "more_body": False}
+                body = None
+                return message
+
+            async def release_and_send(message: Message) -> None:
+                # A client that reads slowly must not keep others waiting.
+                if release is not None:
+                    release()
                 await send(message)
-            return
-        if declared_length is not None and declared_length > self.max_request_bytes:
-            for message in _json_response(413, "Request body is too large."):
-                await send(message)
-            return
 
-        if method == "POST" and path in EXPORT_PATHS and self.limiter.enabled:
-            retry_after = self.limiter.admit(_peer_key(scope))
-            if retry_after is not None:
-                for message in _json_response(
-                    429,
-                    "Export rate limit exceeded. Please try again shortly.",
-                    retry_after=retry_after,
-                ):
-                    await send(message)
-                return
-
-        # Static/icon requests are ordinarily bodyless.  Keep their original
-        # receive channel so response/disconnect handling remains native and
-        # avoid allocating a replay buffer for a normal GET or HEAD.  A
-        # positive declared length is treated as a real body and is buffered;
-        # malformed and oversized declarations were rejected above.
-        if method in {"GET", "HEAD"} and declared_length in {None, 0}:
-            await self.app(scope, receive, send)
-            return
-
-        body = bytearray()
-        while True:
-            message = await receive()
-            message_type = message.get("type")
-            if message_type == "http.disconnect":
-                # The peer has gone away; sending a response can itself fail and
-                # the downstream app must never see a partial request.
-                return
-            if message_type != "http.request":
-                for response in _json_response(400, "Malformed HTTP request body."):
-                    await send(response)
-                return
-            chunk = message.get("body", b"")
-            if not isinstance(chunk, bytes):
-                for response in _json_response(400, "Malformed HTTP request body."):
-                    await send(response)
-                return
-            if len(body) + len(chunk) > self.max_request_bytes:
-                for response in _json_response(413, "Request body is too large."):
-                    await send(response)
-                return
-            body.extend(chunk)
-            if not message.get("more_body", False):
-                break
-
-        if declared_length is not None and declared_length != len(body):
-            for message in _json_response(400, "Content-Length does not match the request body."):
-                await send(message)
-            return
-
-        replayed = False
-
-        async def replay_receive() -> Message:
-            nonlocal replayed
-            if replayed:
-                # The middleware consumed the request body before dispatch.
-                # Preserve the original channel for post-body disconnect
-                # listeners and cancellation-aware response streaming.
-                return await receive()
-            replayed = True
-            return {"type": "http.request", "body": bytes(body), "more_body": False}
-
-        await self.app(scope, replay_receive, send)
-
-
-__all__ = [
-    "DEFAULT_MAX_REQUEST_BYTES",
-    "DEFAULT_MAX_SVG_BYTES",
-    "DEFAULT_MULTIPART_OVERHEAD_BYTES",
-    "DEFAULT_EXPORT_RATE_PER_MINUTE",
-    "DEFAULT_EXPORT_BURST",
-    "DEFAULT_EXPORT_RATE_MAX_KEYS",
-    "EXPORT_PATHS",
-    "ExportRateLimiter",
-    "RequestLimitConfigurationError",
-    "RequestLimitSettings",
-    "RequestLimitsMiddleware",
-]
+            await self.app(scope, replay, release_and_send)
+        except _Rejected as problem:
+            # The rest of the body is not wanted, so the connection ends here.
+            headers = [(b"connection", b"close")]
+            if problem.retry_after is not None:
+                headers.append((b"retry-after", str(problem.retry_after).encode("ascii")))
+            await send_json(send, problem.status, problem.detail, headers)
+        finally:
+            if release is not None:
+                release()
