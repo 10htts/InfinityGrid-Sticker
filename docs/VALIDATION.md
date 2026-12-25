@@ -1,113 +1,55 @@
-# Project validation
+# What was checked
 
-## 2026-12-24: export engine and interface rewrite
+The automated checks are in the [README](../README.md#for-developers). This page lists what was
+checked beyond them, and what was not.
 
-Environment: Linux, Python 3.13 locally and 3.12 in Docker, Node.js 24, Build123d 0.15.
+## 2026-12-25: public site, owner door, word suggestions
+
+Environment: Linux, Docker 29, Python 3.13 locally and 3.12 in the image.
 
 | Check | Result |
 | --- | --- |
-| Before the rewrite | Native 3MF tests failed (`Duplicate Resource ID`); one of four sample labels hit the 75 s limit. |
-| Single exports, same four labels | 3MF 1.1-1.7 s, STEP 1.4-2.3 s. |
-| 50-label plate, container with 1 CPU and 768 MB | 47.5 s, 391 MB peak, no OOM. The browser sends at most 40 labels per request. |
-| 12 detailed STEP labels, same container | 20.4 s, 17 MB (server limit 24 MB). |
-| Cullenect shape | Size and volume match the published OpenSCAD model for 1, 2 and 3 units; meshes are watertight. Fit in a printed socket was not tested. |
-| Automated tests | See the commands in the root README. |
-| `scripts/qualify_docker.py` | Passed. |
-| Browser (Chromium), 1280x800 and 390x844, light and dark | Add from a list, icon picker, delete/undo, and all four collection exports work. |
+| `scripts/qualify_docker.py`: app and gate with the limits of `docker-compose.yml` | 32 of 32 passed. |
+| Way out of the app container | None: not to four internet addresses, not to the host by any of its addresses. The same test from a normal network does find the host. |
+| Owner door through the gate | Opens on the host; refuses proxy headers, foreign names and requests without the owner's header. |
+| Public port | Review, approve, change and delete answer 404, also with forged `Host` and `X-Forwarded-Port` headers. |
+| openrouter.ai through the gate | The app checked the real certificate. No request was sent. |
+| Owner door with a wrong address (`0.0.0.0`, `::`, other IPv6, a public one) | The gate keeps it closed and says why; word suggestions still pass. Publishing port 3001 of the image alone opens nothing. |
+| 800 requests from 60 connections at once: uploads and downloads of 1.9 MB | Answered, or refused with 429, 503 or a closed connection. App at most 109 MiB of 256, gate 25 MiB of 64. |
+| 40 readers of one collection of 2 MB, 40 of a set of 1 MB, 380 connections that read nothing | The app keeps running, at most 131 MiB. |
+| 160 connections that stop in the middle of an upload or download | Another visitor and the owner can still publish. |
+| Filling the room for sync from many networks | New collections are refused; the others stay. |
+| Library with 5,000 shared icons | The list takes 75 ms to make and 140 KB to send. |
+| Database of the version before | Items and synced devices are kept (`tests/test_community.py`). |
 
-Not covered: opening files in a slicer, a physical print, Firefox and Safari.
+Word suggestions were tested against a stand-in for OpenRouter with its own certificate, also through
+the gate.
 
-The section below describes the version before this rewrite. Its notes on
-raster-to-rectangles geometry and the vector fallback no longer apply.
+A separate attempt to break in found weaknesses in an earlier state of this version. They are fixed.
+The rows about wrong addresses, big and stopped requests and room for sync repeat those attacks, and
+tests in `tests/` cover the rest.
 
-## 2026-09-07
+Not covered: a real OpenRouter key and model, `docker compose` itself, a real Cloudflare tunnel,
+another device on the home network, a router that forwards port 3001, IPv6 networks, and ARM.
 
-The local application was reviewed and improved across label correctness, storage,
-exports, rendering, and desktop/mobile usability. This report records local
-validation; deployment acceptance requires checking the running release separately.
-The Clear All workflow now explicitly covers the entire persisted collection.
+## 2026-12-25: interface, studio, sharing and sync
 
-### Findings addressed
+Environment: Chromium.
 
-| Area | Confirmed issue | Result |
-| --- | --- | --- |
-| Label geometry | Two top icons plus two text lines silently omitted line 2. Reduced text sizes moved both lines upward. | Every configured text line has an edit zone and export output. Row centers stay fixed as text size changes. |
-| Fonts and colors | Page font measurements differed from standalone SVG rendering; text ignored its configured color. Embedding the original outline font also unintentionally made previously solid exported lettering hollow. | SVGs and previews now use the solid Bungee font, embedded as TTF with its OFL license included. Cached previews regenerate. Geometry extraction uses black on white; 3MF content remains assigned to white material. |
-| Rendering | Icon source SVGs were fetched with caching disabled on every preview update; whole collections rendered at once. | Concurrent and later reads share a request per icon/version. Failed requests can retry. Collections offer search and 24/50-item pages with two active preview jobs. Stale jobs cannot overwrite replacement tags. |
-| API responsiveness | Both async export routes performed native CAD work on the event loop. | Each export uses an isolated subprocess. Native work has a 75-second deadline and queue/work a shared 85-second deadline. Disconnect/cancellation terminates the child. At most eight exports can be running/waiting, with one active child. |
-| 3MF validity | Generated material resources used the wrong namespace, could collide with object IDs, and contained invalid/missing attributes. | Both styles pass strict lib3mf read-back with zero warnings and black/white materials. |
-| Input validation | Malformed JSON could partially import or break dashboard rendering. Arbitrary IDs and attribute quotes were unsafe. | Entire backups are normalized and validated before state or storage changes; IDs, local SVG references, and HTML attributes are checked/escaped. |
-| Persistence | Storage failures were logged but reported as successful edits. Saved previews inflated storage. Double Save could duplicate a new tag. | Failed saves/imports/deletes keep the existing collection. Derived previews stay in memory. Duplicate saves are guarded. Unreadable storage remains exportable for recovery. |
-| Mobile usability | Mobile cards hid tag names and explicit edit/delete actions. Some controls were 27px high. | Names/actions are visible, controls have larger targets, forms wrap, and the editor footer scrolls without obscuring controls. |
-| Keyboard/accessibility | Preview slots were mouse-only; dialogs lacked focus management and several inputs lacked names. | Slots are buttons; dialogs trap/restore focus, block background interaction, and support Escape. Inputs are named, selection is announced, focus is visible, and reduced motion is respected. |
-| Feedback | Empty-state guidance named a nonexistent button; errors and persistence status were unclear. | Actionable first-tag button, dismissible notices, save feedback, and unsaved-change confirmation. |
-| Asset freshness | Unversioned app resources could remain stale after reload; the catalog version missed some edits/renames. | App resources revalidate and the catalog fingerprints every icon's name, size, and modification time. |
-| Upload admission | Chunked request bodies could reach the multipart parser before the size check. | ASGI middleware enforces a 2 MiB plus 64 KiB request bound before parsing and limits export admission to a burst of eight with 12/minute refill per direct peer. |
-| Export feedback | Busy responses and collection changes could interrupt or alter a batch. | Bounded retries honor Retry-After for 429/503; the 90-second request deadline includes response consumption. Batch inputs are copied and item failures are reported. |
-| Release gate | Docker publication was independent of tests. | Publishing now depends on a reusable GitHub Actions validation job. A dedicated Docker qualification script checks formats/styles, request limits, and resource usage. |
+| Check | Result |
+| --- | --- |
+| Two devices in one browser | Edits to the same label and icon at the same time kept both versions; deletions, undo and search words followed. |
+| Label face against its print outline | Differences are hairlines over 8 layouts, all sizes, compartments and several scripts. |
+| Hostile pictures in the studio | Scripts, external references, entity bombs, huge images and nested `<use>` neither ran, loaded anything, nor froze the page. |
+| Screens | 1280, 768 and 390 px wide, light and dark. |
 
-### Validation evidence
+| Print files | 495 3MF files are closed bodies, and 290 STEP files match them in size and volume. An OrcaSlicer build sliced plates with five colors and with 100 labels, without its window. |
+| Lines of the nozzle in the studio | The shown line is as wide as the nozzle within 0.02 mm, for all four sizes. Outer corners are as round as the nozzle leaves them, or a tenth less. Not compared with a slicer. About 10 ms for a simple icon, 25 for 60 stars. Saved icons are the same with and without them. |
+| Drawing with 5,900 crossing lines on the largest label | Refused after 0.3 seconds; it used to freeze the page for 28. |
+| Review page with a set of 100 labels full of text | The card stays about one screen tall, with its buttons in reach. |
 
-Lettering correction follow-up: 31 frontend tests and all three native geometry
-tests passed. Browser previews now show solid glyphs. The bundled font's H/I/L/M
-glyphs each have one contour, while B/O retain their normal counters. A fresh
-browser download of the two-line socket-head label passed strict lib3mf import
-with zero warnings: all 12 content meshes were white and assigned to extruder 2.
-The actual slicer UI warning described during qualification remains a separate
-open issue; this check does not claim slicer UI acceptance.
+Not covered: the window of a slicer, Bambu Studio, a physical print or fit test, a real phone,
+Safari and Firefox, and real input methods.
 
-Local runtime: Windows, Python 3.13.14, Node.js 22.18.0, FastAPI 0.115.0,
-Build123d 0.10.0, Uvicorn 0.32.1. The repository supports Python 3.12+; the new
-CI workflow targets Python 3.12 on Ubuntu and has not run remotely yet.
-
-- 34 frontend tests: complete size/layout/text-scale matrix; colors and embedded
-  font bytes; malformed/hostile/duplicate imports; storage quota failures; corrupt
-  backup recovery; duplicate Save; icon caching, retry, and invalidation; unsaved
-  edits and nested-modal Escape behavior; Clear All; collection pagination;
-  preview replacement races; retry/backoff and body-download deadlines.
-- 37 Python tests: invalid uploads/dimensions/styles; API responsiveness during
-  CAD work; serialized work, overload and cancellation; static-file scope and
-  caching; catalog invalidation; native STEP geometry and strict 3MF read-back;
-  request-body/rate limits; real child timeout/crash/disconnect cleanup; and
-  rejection of invalid deadline configuration.
-- JavaScript syntax check, Python compilation, and diff whitespace check.
-- Docker qualification on Linux/Python 3.12 passed both styles/formats with a
-  149-solid vector fixture, native read-back, chunked-body checks, and a separate
-  burst-eight/429 admission probe. Peak cgroup memory was 385.1 MiB under the
-  768 MiB limit, with zero OOM events. The 64 MiB tmpfs was empty after export
-  cleanup; peak temporary-file occupancy was not measured. A real TCP disconnect
-  also terminated the CAD subprocess and left the API responsive.
-- Browser inspection at desktop 1280x720 and phone 390x844, including creation,
-  keyboard activation of a slot, two-line top layout, icon search/selection,
-  save and reload, visible mobile edit/delete actions, invalid JSON rejection,
-  valid JSON import/export, and batch SVG completion for two labels.
-- A real browser-generated icon/two-line design reached both STEP and 3MF
-  endpoints successfully (HTTP 200). No unexpected application console errors
-  were observed in the successful editor/export checks.
-
-Browser automation stalled on native confirmation and download-event waiting.
-Discard behavior is covered by state tests. CAD HTTP responses and native round
-trips were verified, but the browser's final saved download files were not read
-  back in the initial pass; the lettering follow-up above did read back its
-  downloaded 3MF. File-picker upload, clipboard/share, and batch CAD ZIPs were not exercised
-end to end in this pass.
-
-### Remaining qualification
-
-1. **Slicer project settings.** Bambu Studio reported an invalid project-settings
-   warning and offered geometry-only import. Strict 3MF validity and white-part
-   assignments passed, but this does not establish acceptance of the partial
-   vendor project settings. Slicer UI testing was stopped by the user. Preserve
-   this distinction when assessing a printable release.
-2. **Large designs and production traffic.** CAD still uses the existing
-   raster-to-rectangles compatibility path and vector fallback. The native SVG
-   importer does not reliably convert text elements; the normal browser path
-   rasterizes glyphs first. Qualify additional complex designs and workloads
-   against configured memory/time limits. Rate budgets are process-local and
-   shared by clients behind a direct reverse-proxy peer.
-3. **Additional UI flows.** File-picker upload, clipboard/share, and batch CAD
-   ZIP downloads still need complete browser coverage. State tests cover Clear
-   All, cancellation, quota failures, corrupt backup recovery, and pending-save
-   invalidation; no user collection was deleted for qualification.
-
-Run the commands in the root README to reproduce the automated checks.
+Known limits: Japanese and Arabic text sits about 3% of the label height off on the workbench
+(the print is right). Screw head sizes not covered by a standard table are estimates.

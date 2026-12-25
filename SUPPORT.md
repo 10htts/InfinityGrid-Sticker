@@ -1,19 +1,13 @@
 # Support
 
-## Getting Help
-- Search existing issues first.
-- If your question is usage-related, open a discussion/issue with:
-  - what you tried
-  - expected behavior
-  - actual behavior
-  - screenshots/logs when relevant
+Look through the existing issues first. If yours is new, open one with:
+- what you did, what you expected, and what happened
+- your browser and system, and whether it is your own server or somebody else's
+- a small example: the label's text, the icon, or a backup file
+- a screenshot if it is about how something looks
 
-## Bug Reports
-Please include:
-- OS and browser
-- app version/commit
-- reproduction steps
-- sample input (tag config / icon / text) if relevant
+If a file does not open or print right, name the program and attach the file.
 
-## Security Issues
-For security concerns, follow `SECURITY.md` and report privately.
+If the owner door says that it is only for the owner, the reason is in `docker compose logs app`.
+
+For security problems, follow [SECURITY.md](SECURITY.md) instead.

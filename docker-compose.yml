@@ -1,49 +1,94 @@
+# How the parts reach each other:
+#
+#   visitors -> Cloudflare -> cloudflared -> app:3000   the public site
+#   your home network -> gate:3001 -> app:3001          the owner door
+#   app -> gate:3002 -> openrouter.ai                   word suggestions
+#
+# The app itself has no way to the internet or to your network. In the tunnel's
+# settings, send the public hostname to http://app:3000, never to port 3001.
+
+x-hardened: &hardened
+  restart: unless-stopped
+  read_only: true
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+  # Visitors must not be able to fill the disk with log lines.
+  logging:
+    driver: json-file
+    options:
+      max-size: 5m
+      max-file: "3"
+
 services:
   app:
+    <<: *hardened
     image: ghcr.io/10htts/infinitygrid-sticker:latest
     pull_policy: always
     container_name: infinitygrid-app
-    restart: unless-stopped
     environment:
-      PORT: "3000"
-      HOST: "0.0.0.0"
-      CAD_WORK_TIMEOUT_SECONDS: "${CAD_WORK_TIMEOUT_SECONDS:-75}"
-      CAD_REQUEST_TIMEOUT_SECONDS: "${CAD_REQUEST_TIMEOUT_SECONDS:-85}"
-      INFINITYGRID_MAX_REQUEST_BYTES: "${INFINITYGRID_MAX_REQUEST_BYTES:-2162688}"
-      INFINITYGRID_EXPORT_RATE_PER_MINUTE: "${INFINITYGRID_EXPORT_RATE_PER_MINUTE:-12}"
-      INFINITYGRID_EXPORT_BURST: "${INFINITYGRID_EXPORT_BURST:-8}"
-      INFINITYGRID_EXPORT_RATE_MAX_KEYS: "${INFINITYGRID_EXPORT_RATE_MAX_KEYS:-1024}"
-    expose:
-      - "3000"
-    read_only: true
-    # Required: export endpoints write transient files via Python tempfile.
+      INFINITYGRID_PUBLISHING: "${INFINITYGRID_PUBLISHING:-review}"
+      INFINITYGRID_DATA_MAX_MB: "${INFINITYGRID_DATA_MAX_MB:-256}"
+      INFINITYGRID_PUBLISH_PER_HOUR: "${INFINITYGRID_PUBLISH_PER_HOUR:-60}"
+      INFINITYGRID_OWNER_HOSTNAMES: "${INFINITYGRID_OWNER_HOSTNAMES:-}"
+      # Safe here only: app_net is closed, and nobody but the gate asks at this port.
+      INFINITYGRID_OWNER_HOST: 0.0.0.0
+      # Limits per visitor. Safe because visitors can only come through cloudflared.
+      INFINITYGRID_CLIENT_IP_HEADER: CF-Connecting-IP
+      OPENROUTER_API_KEY: "${OPENROUTER_API_KEY:-}"
+      OPENROUTER_MODEL: "${OPENROUTER_MODEL:-}"
+      INFINITYGRID_AI_PER_DAY: "${INFINITYGRID_AI_PER_DAY:-300}"
+      INFINITYGRID_AI_RELAY: gate:3002
+    volumes:
+      - infinitygrid_data:/data
+    # SQLite may need room to sort.
     tmpfs:
-      - /tmp:rw,noexec,nosuid,size=${INFINITYGRID_TMP_SIZE:-64m}
-    security_opt:
-      - no-new-privileges:true
-    cap_drop:
-      - ALL
-    pids_limit: ${INFINITYGRID_PIDS_LIMIT:-128}
-    mem_limit: ${INFINITYGRID_MEMORY_LIMIT:-768m}
-    cpus: ${INFINITYGRID_CPUS:-1.0}
+      - /tmp:rw,noexec,nosuid,size=16m
+    pids_limit: 64
+    mem_limit: 256m
+    cpus: 1.0
     networks:
       - app_net
 
-  cloudflared:
-    image: cloudflare/cloudflared:latest
-    container_name: infinitygrid-cloudflared
-    restart: unless-stopped
-    command: tunnel --no-autoupdate run --token ${CLOUDFLARED_TOKEN:?Set CLOUDFLARED_TOKEN in .env}
+  # Holds no secrets and forwards bytes to two fixed places (relay.py).
+  gate:
+    <<: *hardened
+    image: ghcr.io/10htts/infinitygrid-sticker:latest
+    pull_policy: always
+    container_name: infinitygrid-gate
+    command: ["python", "relay.py"]
+    init: true
     depends_on:
       - app
-    read_only: true
+    healthcheck:
+      disable: true
+    # 127.0.0.1: only this computer. Set your server's LAN address in .env to
+    # open the door to your home network. With 0.0.0.0 or an IPv6 address the gate
+    # keeps the door closed: visitors from the internet could look like neighbors.
+    environment:
+      INFINITYGRID_LAN_ADDRESS: "${INFINITYGRID_LAN_ADDRESS:-127.0.0.1}"
+    ports:
+      - "${INFINITYGRID_LAN_ADDRESS:-127.0.0.1}:3001:3001"
+    pids_limit: 32
+    mem_limit: 64m
+    cpus: 0.25
+    networks:
+      - app_net
+      - edge_net
+
+  cloudflared:
+    <<: *hardened
+    image: cloudflare/cloudflared:latest
+    container_name: infinitygrid-cloudflared
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: "${CLOUDFLARED_TOKEN:?Set CLOUDFLARED_TOKEN in .env}"
+    depends_on:
+      - app
     # Keep a writable runtime temp dir for cloudflared internals.
     tmpfs:
       - /tmp:rw,noexec,nosuid,size=16m
-    security_opt:
-      - no-new-privileges:true
-    cap_drop:
-      - ALL
     pids_limit: 64
     mem_limit: 128m
     cpus: 0.5
@@ -51,8 +96,14 @@ services:
       - app_net
       - edge_net
 
+volumes:
+  infinitygrid_data:
+
 networks:
   app_net:
     internal: true
+    # Without this the app could still reach programs on the server itself.
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
   edge_net:
     driver: bridge

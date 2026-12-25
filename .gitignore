@@ -24,6 +24,9 @@ Thumbs.db
 .vscode/
 .idea/
 
+# Community database and admin key
+data/
+
 # Build / generated artifacts
 tmp/
 *.log

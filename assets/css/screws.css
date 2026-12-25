@@ -1,0 +1,39 @@
+/* Screw label builder: choices on the left, the labels they make on the right. */
+.screws-dialog[open] { height: min(820px, calc(100dvh - 2rem)); }
+
+.screws { display: grid; grid-template-columns: minmax(0, 6fr) minmax(0, 5fr); gap: 1.5rem; height: 100%; }
+.screws > * { min-height: 0; overflow-y: auto; }
+.screws-controls { display: grid; align-content: start; gap: 1.1rem; padding: 4px; }
+.screws-controls .segmented { justify-self: start; min-width: min(100%, 17rem); }
+.screws-controls .segmented button { white-space: nowrap; }
+.screws-controls .chip { min-width: 2.9rem; min-height: 40px; justify-content: center; }
+
+.screws-heads { display: grid; grid-template-columns: repeat(auto-fill, minmax(5.25rem, 1fr)); gap: 0.25rem; }
+.screws-heads .tile { padding: 0.3rem; }
+.screws-head-picture { display: flex; align-items: center; justify-content: center; width: 100%; height: 2.75rem; border-radius: 10px; background: #fff; }
+.screws-head-picture img { width: calc(100% - 1rem); height: 1.9rem; object-fit: contain; }
+
+/* The drive drawings are black, so they sit on white in both themes. */
+.screws-drive { width: 26px; height: 26px; padding: 2px; border-radius: 50%; background: #fff; }
+.chip:has(.screws-drive) { padding-left: 0.4rem; }
+
+.screws-preview { display: grid; align-content: start; gap: 0.75rem; padding: 1rem; border-radius: var(--r-m); background: var(--stage); }
+.screws-preview > .meta { color: var(--text); }
+.screws-list { display: flex; flex-wrap: wrap; align-items: start; gap: 1rem 0.75rem; }
+.screws-list li { display: grid; justify-items: start; gap: 0.3rem; width: 100%; }
+.screws-list .label-plate { --px: 7.5px; }
+.screws-list .meta { color: var(--text); }
+
+.screws-status { align-self: center; margin-right: auto; }
+
+@media (max-width: 720px) {
+    .screws-dialog[open] { height: calc(100dvh - 1.5rem); }
+    .screws { display: block; height: auto; }
+    .screws > * { overflow: visible; }
+    .screws-preview { margin-top: 1.5rem; }
+    .screws-controls .chip { min-height: 44px; }
+    .screws-controls .segmented { justify-self: stretch; }
+    .screws-controls .segmented button { min-height: 44px; }
+    .screws-status { width: 100%; }
+    .screws-status:empty { display: none; }
+}

@@ -1,152 +1,184 @@
 # InfinityGrid Sticker Designer
 
-InfinityGrid Sticker Designer is a self-hosted web app for creating Gridfinity-style label stickers with icon + text layouts and exporting them for printing/CAD workflows.
+Make labels for your Gridfinity bins: type on the label, pick or draw an icon, and
+download a print plate in two or more colors. Free, no accounts, works on a phone.
 
-## Features
-- Label editor with icons, one or two text lines, and a preview shown as it prints.
-- Two label shapes: the InfinityGrid plate with side tabs, and
-  [Cullenect](https://github.com/CullenJWebb/Cullenect-Labels) labels (1.2 mm thick, with the
-  V1 latches on one-unit labels).
-- **Add from a list**: one label per line, with patterns such as `M{3,4,5}x{8..12} | Socket head`,
-  or two columns pasted from a spreadsheet.
-- Export formats:
-  - **Print plate**: many labels laid out on your print bed in one `3MF`
-  - `3MF` (two parts per label, with print colors already assigned)
-  - `STEP` (multi-body CAD)
-  - `SVG` (outlines only, no font needed)
-- Print colors per label, flush or raised surface.
-- Select, search, duplicate, and undo deletes.
-- JSON backup and import.
-- Local icon library from `Icons_SVG/`.
-- Labels are saved in the browser. Light and dark themes follow the system.
+Everything is made in the visitor's browser: labels, pictures, 3MF and STEP files. The server
+only hands out the page and keeps what people share, so it runs on a very small computer.
 
-## Project Status
-- Actively maintained.
-- Suitable for personal/self-hosted use.
-- Contributions are welcome.
+## What it does
 
-## Stack
-- Frontend: `index.html`, `assets/js/`, `assets/css/app.css` (no build step)
-- Backend: FastAPI + Build123d (`server.py`)
-- Packaging: Docker (`Dockerfile`, `docker-compose.yml`)
+**Labels**
+- Type directly on the label. Icons that match your text are suggested as you type.
+- Sizes from a third of a unit to three units, or any custom size.
+- Four plates: InfinityGrid side tabs,
+  [Cullenect](https://github.com/CullenJWebb/Cullenect-Labels),
+  [Pred](https://www.printables.com/model/592545-gridfinity-bin-with-printable-label-by-pred-parame) style tabs with latch holes, and a plain flat plate.
+- Up to four compartments on one label, for divided bins.
+- **Screw labels**: the screw is drawn at its real size, metric or inch, many lengths at once.
+- **Add from a list**: one label per line, patterns such as `M3x{6,8,10} | Socket head`,
+  or columns pasted from a spreadsheet.
 
-## Requirements
-- Python `3.12+`
-- `pip`
-- Optional: Docker / Docker Compose
+**Icons**
+- Search the library by any word people use for a part, and add your own search words.
+- Draw icons in the studio with shapes and a pen, in up to four colors, or import an SVG, PNG
+  or JPG and edit it.
+- See how a 0.2, 0.4, 0.6 or 0.8 mm nozzle would print it while you draw, and which parts are too thin.
+- Share an icon with everyone. The owner of the site approves it first.
 
-## Local Development
-1. Create and activate a virtual environment.
-2. Install dependencies:
-   - `pip install -r requirements.txt`
-3. Run:
-   - `python server.py`
-4. Open:
-   - `http://localhost:3000`
+**Printing**
+- Print plates laid out on your bed with copies per label, or one file per label.
+- `3MF` with the colors already assigned, `STEP`, `SVG` outlines, and `PNG` for label printers.
+- A fit setting, and a small fit test to find the right one for your printer.
 
-## Validation
+Labels are saved in the browser. Backup files and device sync move them elsewhere.
 
-Install development dependencies with `python -m pip install -r requirements-dev.txt`.
-Run the regression checks (Node.js 22+ and the Python dependencies are required):
+## Run it
+
+With Python 3.12 or newer:
 
 ```sh
-for file in assets/js/*.js; do node --check "$file"; done
-node --test tests/frontend-*.test.cjs
-python -m unittest discover -s tests -v
+pip install -r requirements.txt
+python server.py
 ```
 
-The Python suite includes native STEP and 3MF round trips. The frontend suite covers
-label layouts, import/storage failures, caching, fonts, and editor state. Browser checks
-remain necessary for layout, keyboard navigation, and download behavior. GitHub Actions
-runs these automated checks on pushes and pull requests.
-
-See [the validation report](docs/VALIDATION.md) for findings, local evidence, and remaining work.
-Labels are saved on the current device; use **Back up** for a portable JSON file.
-**Clear all** asks for confirmation and removes the entire saved collection,
-including hidden pages and search results. Back up first if you may need it.
-
-## Docker
-Build and run locally:
-1. `docker build -t infinitygrid-sticker:local .`
-2. `docker run --rm -p 3000:3000 infinitygrid-sticker:local`
-3. Open `http://localhost:3000`
-
-Cloudflared sidecar deployment is available via `docker-compose.yml` and `.env.example`.
-Note: `docker-compose.yml` currently references `ghcr.io/10htts/infinitygrid-sticker:latest` by default.
-Forks should update the image reference to their own registry/image.
-Runtime note: export workers use temporary files. In hardened deployments (`read_only: true`), keep a writable `/tmp` mount (tmpfs is recommended).
-
-The Compose defaults reserve 768 MB of memory and a 64 MB `/tmp` mount. CAD runs
-in a separate process for each request, with one active worker and up to eight
-active/waiting requests. Default limits are 75 seconds for native work and 85
-seconds for the queue plus native work. A client disconnect terminates its work.
-Uploads are bounded before multipart parsing, including chunked requests.
-
-The browser splits large collections into requests of up to 40 labels (12 for
-STEP), so big exports stay inside those limits. A collection larger than 40 labels
-produces more than one print plate.
-
-Export admission defaults to 12 requests/minute per direct peer with a burst of
-eight. Forwarded IP headers are not trusted: clients behind the same reverse
-proxy share that peer's budget. The browser retries short 429/503 responses.
-See `.env.example` for overrides; set `INFINITYGRID_EXPORT_RATE_PER_MINUTE=0` to
-disable application rate limiting when an external proxy provides it.
-
-Run the isolated local container checks with:
+Or with Docker:
 
 ```sh
+docker build -t infinitygrid-sticker .
+docker run --rm -p 127.0.0.1:3000:3000 -v infinitygrid_data:/data infinitygrid-sticker
+```
+
+There are two addresses:
+
+| Address | For whom |
+| --- | --- |
+| `http://localhost:3000` | Everybody. People can use everything and add icons and sets. |
+| `http://localhost:3001` | You, the owner. The same site, where you can also approve, change and delete. |
+
+A plain `docker run` keeps the owner door shut inside the container, even if you publish port 3001.
+To use it on the server itself, open it on purpose, and only for `127.0.0.1`. Add this before the
+name of the image:
+
+```sh
+-e INFINITYGRID_OWNER_HOST=0.0.0.0 -p 127.0.0.1:3001:3001
+```
+
+## Put it online
+
+`docker-compose.yml` runs the site behind a Cloudflare tunnel, so no port of your router has to
+be open. It needs Docker 28 or newer with Compose.
+
+1. Make a tunnel in the Cloudflare dashboard. Send its public hostname to `http://app:3000`.
+   **Never send it to port 3001.**
+2. Copy `.env.example` to `.env` and fill in the tunnel's token.
+3. Run `docker compose up -d`.
+
+Compose downloads the published image. To run your own build, change both `image` lines and
+remove the `pull_policy` lines next to them.
+
+The app itself can reach neither the internet nor your home network. A second small container, the
+gate, passes on two things only: the owner door, and word suggestions to openrouter.ai.
+
+## Open the owner door on your network
+
+At first the owner door opens only on the server itself. To use it from your other devices, put
+the server's own address in `.env` and run `docker compose up -d` again:
+
+```sh
+INFINITYGRID_LAN_ADDRESS=192.168.1.10
+```
+
+Then open `http://192.168.1.10:3001` at home. New icons and sets wait there for you.
+
+There is no password: **everybody on your home network is the owner.** Three rules keep
+everybody else out:
+
+- Never forward port 3001 in your router.
+- Use the server's own IPv4 address, not `0.0.0.0` or an IPv6 address. Docker can make visitors
+  from the internet look as if they came from your own network, so the door stays closed then.
+- Give the server a fixed address in your router, so that this one stays right.
+
+`INFINITYGRID_PUBLISHING` in `.env` sets what happens with new items: `review` (they wait for you, the
+default), `open` (everybody sees them at once) or `off` (nobody can share).
+
+## Search words from an AI
+
+People who name an icon can ask for more search words. This is off until you connect
+[OpenRouter](https://openrouter.ai):
+
+1. Make a key on [openrouter.ai/settings/keys](https://openrouter.ai/settings/keys), only for this
+   site, and **give the key a small credit limit of its own** that resets every day.
+2. Put it in `.env` as `OPENROUTER_API_KEY` and run `docker compose up -d` again.
+
+The key stays on the server. Only the name and group of the icon are sent, and only when someone
+presses the button. The site asks at most 300 times a day for all visitors together
+(`INFINITYGRID_AI_PER_DAY`), a tenth of that for one visitor, and remembers the answers. With Claude Haiku at its December 2026 price
+that is about $0.05 a day at most. A model that costs more than $1 per million tokens in or
+$5 out is refused, which keeps the worst day below $0.50.
+
+## Backups
+
+Shared items and synced devices live in one database, in the `infinitygrid_data` volume (`./data`
+without Docker). Copy it out while the site runs:
+
+```sh
+docker compose exec app python community.py backup /data/backup.db
+docker compose exec -T app cat /data/backup.db > backup.db
+```
+
+And put it back:
+
+```sh
+docker compose exec -T app sh -c 'cat > /data/backup.db' < backup.db
+docker compose exec app python community.py restore /data/backup.db
+```
+
+Always restore with this command. It tells synced devices that the server went back in time;
+without that, they could remove each other's newer labels. It also checks every shared item again
+and tells you how many it left out.
+
+## Good to know
+
+- Shared work is published under [CC0](https://creativecommons.org/publicdomain/zero/1.0/).
+- Device sync keeps a copy of someone's labels under a random code. Anyone with that code can read
+  them; the server stores only a hash of it.
+- When the room for sync is full, nobody's copy is removed for somebody else: new devices are told
+  that there is no room. **Free space for sync** on the owner door removes copies that no device has
+  used for a while. After 400 days without use a copy goes by itself.
+- If the data folder is not writable, sharing and sync turn off and everything else keeps working.
+- All settings are explained in `.env.example`. How the site protects itself is in
+  [SECURITY.md](SECURITY.md).
+
+## For developers
+
+Plain scripts without a build step, FastAPI and SQLite.
+
+- `index.html`: page shell and script order.
+- `assets/js/`: `label.js` (label model and drawing), `store.js` (saved data), `ui.js` (dialogs and
+  helpers), `solid.js`, `threemf.js` and `step-file.js` (print files), then one file per screen.
+- `assets/css/`: `base.css` (design tokens and controls), then one file per screen.
+- `Icons_SVG/`: the built-in icons.
+- `server.py`: the two doors, headers and files. `community.py`: shared items, review and sync.
+  `words.py`: AI search words. `request_limits.py`: sizes and rates. `relay.py`: the gate.
+
+Checks, with Python and Node.js 22 or newer. The first line also installs a CAD library that reads
+exported files back; the site itself does not use it.
+
+```sh
+pip install -r requirements-dev.txt
+for file in assets/js/*.js; do node --check "$file"; done
+node --test tests/frontend-*.test.cjs
+python -m unittest discover -s tests
 python scripts/qualify_docker.py
 ```
 
-This builds a dedicated image, tests both native formats/styles and chunked
-uploads, checks resource usage and rate limits, and removes only containers
-carrying its validation ownership label. Publishing to GHCR requires the GitHub
-Actions validation job to pass first.
+The last one builds the image, runs it the way Compose does, and checks that the app is shut in and
+that only the owner door can delete. See [docs/VALIDATION.md](docs/VALIDATION.md) for what was
+checked by hand.
 
-## API
-- `GET /healthz`: liveness check, used by the Docker health check.
-- `GET /api/icons`
-- `POST /api/export_step`, `POST /api/export_3mf`: one label as form data
-  (`svg_file`, `width`, `height`, `style`, optional `base_color` and `content_color` as `#rrggbb`,
-  optional `label_shape`: `classic` or `cullenect`).
-- `POST /api/export_batch`: up to 100 labels as JSON. `output` is `plate` (one 3MF),
-  `3mf`, or `step` (both ZIP archives). The request-size and time limits still apply.
-
-  ```json
-  {
-    "output": "plate",
-    "style": "flush",
-    "labels": [
-      {"name": "M3x8", "svg": "<svg ...>", "width": 34.5, "height": 10.5,
-       "x": 5, "y": 5, "base_color": "#000000", "content_color": "#FFFFFF",
-       "label_shape": "classic"}
-    ]
-  }
-  ```
-
-SVG input must contain filled paths. Text elements are not converted.
-
-## Repository Layout
-- `server.py`: API, validation, and export queue.
-- `cad_worker.py`: isolated native geometry generation.
-- `threemf.py`: 3MF writer (materials, plate layout, slicer settings).
-- `request_limits.py`: request-body and export admission limits.
-- `index.html`: UI shell.
-- `assets/js/app.js`: editor, label rendering, storage, and single exports.
-- `assets/js/contours.js`: traces rendered labels into smooth outlines.
-- `assets/js/collection.js`: add from a list, plate layout, and collection exports.
-- `assets/css/app.css`: styling.
-- `Icons_SVG/`: icon source assets.
-- `bases/`: base STL assets used by export routines.
-- `docs/`: project notes and technical handoff docs.
-
-## Documentation
-- Contributing: `CONTRIBUTING.md`
-- Security policy: `SECURITY.md`
-- Code of conduct: `CODE_OF_CONDUCT.md`
-- Changelog: `CHANGELOG.md`
-- Support: `SUPPORT.md`
-- Third-party notices: `THIRD_PARTY_NOTICES.md`
+More: [CONTRIBUTING.md](CONTRIBUTING.md), [SUPPORT.md](SUPPORT.md), [CHANGELOG.md](CHANGELOG.md),
+[CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md), [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 ## License
-This project is licensed under the MIT License. See `LICENSE`.
+MIT. See [LICENSE](LICENSE).

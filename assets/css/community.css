@@ -1,0 +1,93 @@
+/* Publishing, word suggestions, shared sets, review and device sync. */
+
+/* tile-picture pads by a share of the surrounding width, far too much here. */
+.community-picture { width: 112px; margin: 0 auto; padding: 14px; }
+.community-indent { padding-left: calc(20px + 0.6rem); }
+.community-state { justify-items: center; text-align: center; }
+
+.community-words { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem; }
+.community-words span { display: contents; }
+.community-words .chip { min-height: 40px; }
+.community-words .ui-icon { width: 14px; height: 14px; }
+.community-words input { flex: 1 1 12rem; width: auto; }
+
+.community-suggest .btn { min-height: 40px; }
+.community-suggest .row .hint { flex: 1 1 12rem; }
+.community-suggested { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem; }
+.community-suggested .chip { min-height: 40px; overflow-wrap: anywhere; white-space: normal; }
+.community-suggested .ui-icon { width: 14px; height: 14px; }
+.community-owner .btn { min-height: 44px; }
+.icon-detail ~ .community-owner { margin-top: 1rem; }
+.dialog .chip-row .chip, .community-review .chip-row .chip { min-height: 40px; }
+
+/* ---------- Labels to look at or pick ---------- */
+.community-labels { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(210px, 100%), 1fr)); gap: 0.5rem; }
+.community-label { display: flex; align-items: center; justify-content: center; min-width: 0; min-height: 88px; padding: 0.75rem; border: 2px solid transparent; border-radius: var(--r-m); background: var(--stage); }
+.community-label:hover { border-color: var(--line-strong); }
+.community-label[aria-pressed="true"] { border-color: var(--accent); background: var(--accent-soft); }
+.community-label .label-plate, .community-peek .label-plate, .community-card-peek .label-plate, .community-review .label-plate { --px: 5px; }
+
+.community-peek { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(140px, 100%), 1fr)); justify-items: center; gap: 0.75rem; padding: 0.9rem; border-radius: var(--r-m); background: var(--stage); }
+
+/* ---------- Shared sets ---------- */
+.community-finder { margin-bottom: 1.25rem; }
+.community-finder .search { max-width: 420px; }
+.community-finder .chip { min-height: 40px; }
+.community-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(280px, 100%), 1fr)); gap: 1rem; }
+.community-card { display: grid; gap: 0.15rem; height: 100%; padding: 0.6rem 0.6rem 0.9rem; text-decoration: none; transition: box-shadow 0.12s; }
+.community-card:hover { box-shadow: var(--shadow-2); }
+.community-card > :not(.stage) { min-width: 0; padding: 0 0.4rem; }
+.community-card-peek { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 0.5rem; height: 182px; margin-bottom: 0.5rem; overflow: hidden; }
+.community-card-peek .label-plate { max-width: min(100%, 160px); }
+.community-card-name { font-weight: 600; }
+.community-cards > .empty { grid-column: 1 / -1; }
+
+.community-back { margin: 0 0 0.5rem -0.75rem; }
+#setsView h1, #setsView .view-header > div, .community-review h2 { min-width: 0; overflow-wrap: anywhere; }
+.community-hint { margin-bottom: 0.75rem; }
+
+/* ---------- Review ---------- */
+.community-review { max-width: 880px; margin: 0 auto; }
+.community-reviewed { display: grid; align-content: start; justify-items: start; gap: 0.35rem; min-width: 0; }
+.community-reviewed .community-label { justify-self: stretch; }
+.community-reviewed p { max-height: 6em; margin: 0; overflow-y: auto; overflow-wrap: anywhere; }
+/* However much a set holds, the buttons under it stay near. */
+.community-review .community-labels { max-height: 70vh; padding: 2px; overflow-y: auto; }
+.community-reviewed .badge { white-space: normal; }
+.community-review .view-header { margin-bottom: 0; }
+.community-tabs { flex-wrap: wrap; }
+.community-tabs button { min-height: 40px; }
+.community-item { display: grid; gap: 1rem; padding: 1.25rem; border: 2px solid transparent; }
+.community-item.is-current { border-color: var(--line-strong); }
+.community-item-actions { justify-content: flex-end; }
+.community-item-actions .btn { min-width: 8rem; min-height: 44px; }
+.community-review-icon { display: grid; grid-template-columns: minmax(0, 220px) minmax(0, 1fr); gap: 1.25rem; }
+.community-review-icon > .stack-s { align-content: start; overflow-wrap: anywhere; }
+.community-review-pictures { display: grid; align-content: start; gap: 0.75rem; }
+.community-review-pictures .community-picture { width: 100%; padding: 28px; }
+.community-ink { display: flex; align-items: center; gap: 0.75rem; }
+.community-ink .community-picture, .community-review-pictures .community-ink .community-picture { width: 84px; margin: 0; padding: 10px; }
+.community-inks { display: flex; flex-wrap: wrap; gap: 0.75rem 1.5rem; }
+.community-reports { padding: 0.75rem 1rem; border-radius: var(--r-m); background: var(--warn-soft); color: var(--warn); overflow-wrap: anywhere; }
+.community-count { text-decoration: none; min-height: 40px; white-space: nowrap; }
+.community-count[aria-current] { background: var(--accent-soft); color: var(--accent); }
+
+/* ---------- Device sync ---------- */
+.community-sync { min-height: 40px; color: var(--muted); }
+.community-sync:is([data-status="offline"], [data-status="problem"], [data-status="large"], [data-status="unreadable"], [data-status="gone"]) { background: var(--warn-soft); color: var(--warn); }
+.community-code { display: grid; grid-template-columns: repeat(4, auto); justify-content: center; gap: 0.25rem 1rem; padding: 0.9rem 1rem; font-size: 1.25rem; font-weight: 600; letter-spacing: 0.04em; user-select: all; }
+.community-sync-more { display: grid; justify-items: start; gap: 0.25rem; padding-top: 0.75rem; box-shadow: 0 -1px 0 var(--line); }
+.community-sync-more .btn { min-height: 40px; margin-left: -0.75rem; white-space: normal; text-align: left; }
+
+@media (max-width: 900px) {
+    .community-sync span { display: none; }
+    .community-sync { width: 44px; min-height: 44px; padding: 0; }
+}
+
+@media (max-width: 720px) {
+    .community-review-icon { grid-template-columns: minmax(0, 1fr); }
+    .community-review-pictures { grid-template-columns: 1fr 1fr; align-items: center; }
+    .community-item-actions .btn { flex: 1; min-width: 0; }
+    .community-keys { display: none; }
+    .community-labels { grid-template-columns: repeat(auto-fill, minmax(min(150px, 100%), 1fr)); }
+}

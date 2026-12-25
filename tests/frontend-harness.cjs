@@ -84,6 +84,7 @@ function loadApp({ globals = {}, storage: initialStorage = {}, elements = {} } =
         clearTimeout,
         setInterval,
         clearInterval,
+        performance,
         Blob,
         URL,
         URLSearchParams,

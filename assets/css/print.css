@@ -1,0 +1,84 @@
+/* The print dialog: the plates on the left, a few choices on the right. */
+.print-layout { display: grid; grid-template-columns: minmax(0, 1fr) 340px; grid-template-rows: auto 1fr; gap: 1rem 1.75rem; align-items: start; }
+.print-preview, .print-checks { grid-column: 1; min-width: 0; }
+.print-options { display: grid; grid-column: 2; grid-row: 1 / span 2; gap: 1rem; min-width: 0; margin: 0; }
+.print-options:disabled { opacity: 0.55; }
+.print-options .meta { display: block; font-weight: 400; line-height: 1.3; }
+
+.print-single .print-layout { grid-template-columns: minmax(0, 1fr); grid-template-rows: none; }
+.print-single .print-layout > * { grid-column: 1; grid-row: auto; }
+.print-single figure { grid-column: 1 / -1; justify-self: center; width: min(100%, 320px); }
+
+/* ---------- The bed, as it lies in front of the printer ---------- */
+.print-bed {
+    position: relative;
+    width: min(100%, calc(54dvh * var(--bed-w) / var(--bed-d)));
+    aspect-ratio: var(--bed-w) / var(--bed-d);
+    margin-inline: auto;
+    border: 1px solid var(--line-strong);
+    border-radius: var(--r-s);
+    background-color: var(--sunken);
+    /* A line every 20 mm, counted from the front left corner. */
+    background-image:
+        linear-gradient(to top, var(--line) 1px, #0000 1px),
+        linear-gradient(to right, var(--line) 1px, #0000 1px);
+    background-size: calc(20 / var(--bed-w) * 100%) calc(20 / var(--bed-d) * 100%);
+    background-position: left bottom;
+}
+
+.print-spot { position: absolute; }
+.print-spot .label-plate { width: 100%; max-width: none; height: 100%; }
+.print-bed-label { position: absolute; top: 0.25rem; right: 0.5rem; color: var(--muted); font-size: 0.875rem; }
+.print-pager { display: flex; align-items: center; justify-content: center; gap: 0.5rem; min-height: 44px; font-weight: 600; }
+.print-pager .meta { font-weight: 400; }
+
+/* ---------- Label pictures ---------- */
+.print-sheet { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 1rem; align-items: center; max-height: 54dvh; padding: 1rem; overflow-y: auto; border-radius: var(--r-m); background: var(--sunken); }
+.print-sheet figure { display: grid; justify-items: center; gap: 0.25rem; min-width: 0; margin: 0; }
+.print-dots { display: grid; place-items: center; width: 100%; min-height: 40px; }
+.print-dots canvas { max-width: 100%; border: 1px solid var(--line-strong); background: #fff; image-rendering: pixelated; }
+
+/* ---------- Things to know ---------- */
+.print-checks { display: grid; gap: 0.75rem; }
+.print-checks:empty { display: none; }
+.print-problem { padding: 0.7rem 0.9rem; border-radius: var(--r-m); background: var(--warn-soft); color: var(--warn); }
+.print-problem ul { max-height: 6.5rem; overflow-y: auto; font-weight: 600; overflow-wrap: anywhere; }
+.print-warnings summary { min-height: 40px; padding-block: 0.5rem; color: var(--warn); font-weight: 600; cursor: pointer; }
+.print-warnings ul { display: grid; grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); gap: 0.5rem; max-height: 14rem; overflow-y: auto; padding: 4px; }
+.print-warnings button { display: grid; justify-items: center; gap: 0.35rem; width: 100%; min-width: 0; padding: 0.6rem; border: 0; border-radius: var(--r-m); background: var(--sunken); }
+.print-warnings button:hover { background: var(--hover); }
+.print-warnings button span { max-width: 100%; }
+
+/* ---------- Choices ---------- */
+.print-choices { display: grid; gap: 0.35rem; }
+.print-choice { display: flex; align-items: center; gap: 0.75rem; min-height: 52px; padding: 0.3rem 0.7rem; border: 2px solid transparent; border-radius: var(--r-m); background: var(--sunken); line-height: 1.3; text-align: left; }
+.print-choice:hover { background: var(--hover); }
+.print-choice[aria-pressed="true"] { border-color: var(--accent); background: var(--accent-soft); }
+.print-choice svg { flex: none; width: 40px; height: 32px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+
+.print-options .segmented button { min-height: 40px; padding-inline: 0.25rem; }
+.print-surface { flex: none; width: 48px; height: 16px; }
+.print-surface .print-plate-ink { fill: var(--line-strong); }
+.print-surface .print-letter-ink { fill: var(--accent); }
+.print-bed-size { display: grid; grid-template-columns: 1fr 1fr; gap: 0.75rem; }
+.print-tapes { display: flex; flex-wrap: wrap; gap: 0.4rem; }
+.print-tapes .chip { min-height: 40px; }
+.print-fit-test { justify-self: start; min-height: 40px; }
+.print-tip { padding: 0.6rem 0.8rem; border-radius: var(--r-m); background: var(--sunken); font-size: 0.875rem; }
+
+/* ---------- Progress and result ---------- */
+.print-status { display: grid; flex: 1 1 260px; gap: 0.35rem; align-self: center; min-width: 0; font-size: 0.875rem; }
+.print-status progress { width: 100%; accent-color: var(--accent); }
+.print-single .print-status:empty { display: none; }
+
+@media (max-width: 720px) {
+    .print-layout { grid-template-columns: minmax(0, 1fr); grid-template-rows: none; }
+    .print-layout > * { grid-column: 1; }
+    .print-options { grid-row: auto; }
+    .print-sheet { max-height: 42dvh; }
+    .print-bed { width: min(100%, calc(42dvh * var(--bed-w) / var(--bed-d))); }
+    .print-status { flex-basis: 100%; }
+    .print-status:empty { display: none; }
+    .print-fit-test { justify-self: stretch; min-height: 44px; }
+    .print-tapes .chip, .print-options .segmented button, .print-pager .icon-btn { min-height: 44px; }
+}

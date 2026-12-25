@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 180 178" width="180" height="178">
+  <!-- Outer ring (86–70) and inner ring (50–32) -->
+  <path fill="#000" fill-rule="evenodd" d="M 90,3 A 86,86 0 1,1 89.99,3 Z M 90,19 A 70,70 0 1,0 90.01,19 Z M 90,39 A 50,50 0 1,1 89.99,39 Z M 90,57 A 32,32 0 1,0 90.01,57 Z" />
+  <!-- 8 balls in the raceway between the rings (radius 60, ball r 7.5) -->
+  <circle cx="90" cy="29" r="7.5" fill="#000" />
+  <circle cx="132.43" cy="46.57" r="7.5" fill="#000" />
+  <circle cx="150" cy="89" r="7.5" fill="#000" />
+  <circle cx="132.43" cy="131.43" r="7.5" fill="#000" />
+  <circle cx="90" cy="149" r="7.5" fill="#000" />
+  <circle cx="47.57" cy="131.43" r="7.5" fill="#000" />
+  <circle cx="30" cy="89" r="7.5" fill="#000" />
+  <circle cx="47.57" cy="46.57" r="7.5" fill="#000" />
+</svg>

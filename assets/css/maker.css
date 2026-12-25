@@ -1,0 +1,244 @@
+/* The workbench: the label on its stage, and the choices under it. */
+
+.workbench { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1.25rem; }
+
+@media (min-width: 1000px) {
+    .workbench { grid-template-columns: minmax(0, 62fr) minmax(0, 38fr); align-items: start; }
+
+    .workbench > .tray {
+        --tray-stick: 0;
+        position: sticky;
+        top: calc(var(--topbar) + 1.25rem);
+        min-height: 20rem;
+        max-height: calc(100dvh - var(--topbar) - 2.5rem);
+        overflow-y: auto;
+        overscroll-behavior: contain;
+    }
+}
+
+/* A large screen shows everything at once: the icons get the height that is left. */
+@media (min-width: 1000px) and (min-height: 700px) {
+    .workbench {
+        --full: calc(100dvh - var(--topbar) - 1.75rem);
+        padding-block: 1rem 0.75rem;
+    }
+
+    .workbench > .tray { top: calc(var(--topbar) + 1rem); max-height: var(--full); }
+    .maker > .panel { display: flex; flex-direction: column; min-height: var(--full); }
+    .maker-icons, .maker-icons > [data-part="pickerBox"], .maker-icons .icon-picker { display: flex; flex: 1 0 auto; flex-direction: column; }
+    .maker-icons .icon-grid { flex: 1 0 7rem; overflow-y: auto; }
+    /* Two full rows on a small laptop. */
+    .maker-icons .icon-tile { padding-block: 0.2rem; }
+    .maker-icons .icon-grid .tile { scroll-margin-top: 0; }
+    .maker-icons .icon-tile .tile-picture { max-width: 58px; }
+    .maker-icons .icon-picker { gap: 0.5rem; }
+    .panel > .maker-icons { padding-bottom: 0; }
+}
+
+/* Without the height for both, Shape and Style take the place of the icons while they are open. */
+@media (min-width: 1000px) and (min-height: 700px) and (max-height: 959px) {
+    .maker-choices:has(.maker-shapes) + .maker-icons { display: none; }
+}
+
+@media (min-width: 1000px) and (min-height: 700px) and (max-height: 1099px) {
+    .maker-choices:has(.maker-style) + .maker-icons { display: none; }
+}
+
+/* ---------- Stage ---------- */
+.maker-top { background: var(--surface); border-radius: var(--r-l) var(--r-l) 0 0; box-shadow: 0 1px 0 var(--line); }
+
+/* The label stays in view while its choices scroll under it. */
+@media (min-height: 640px) {
+    .maker-top { position: sticky; top: var(--topbar); z-index: 4; }
+    /* Nor does it cover what the page scrolls to. */
+    .maker-icons { scroll-margin-top: calc(var(--maker-top, 0px) - 1rem); }
+    .maker-icons .tile { scroll-margin-top: var(--maker-top, 0px); }
+}
+
+.maker-stage {
+    --room: clamp(100px, 100dvh - 650px, 250px); /* for the label's height */
+    position: relative;
+    grid-template-rows: 1fr auto;
+    min-height: calc(min(var(--room), 195px) + 68px);
+    padding: 24px 1rem 0;
+    border-radius: var(--r-l) var(--r-l) 0 0;
+}
+
+.maker-undo { position: absolute; top: 0.4rem; right: 0.4rem; color: var(--text); }
+
+.maker-plate { display: grid; justify-items: center; width: 100%; }
+/* Wide labels fill the stage; small and high ones are not blown up. */
+.maker-plate .label-plate { --px: min(17px, var(--room, 250px) / var(--oh)); }
+.maker-plate .label-face { container-type: inline-size; }
+
+.maker-ghost { position: fixed; z-index: 30; transform-origin: 0 0; pointer-events: none; }
+.maker-ghost .label-plate { max-width: none; }
+
+/* Boxes in mm from the label's corner; --w is the label's width in mm. */
+.maker-slot, input.maker-text[type="text"] {
+    --mm: calc(100cqw / var(--w));
+    position: absolute;
+    left: calc(var(--x) * var(--mm));
+    top: calc(var(--y) * var(--mm));
+    width: calc(var(--bw) * var(--mm));
+    height: calc(var(--bh) * var(--mm));
+}
+
+/* Text as createTextSVGElement() draws it, with the same outline. */
+input.maker-text[type="text"] {
+    min-height: 0;
+    padding: calc(var(--pt) * var(--mm)) calc(var(--pr) * var(--mm)) calc(var(--pb) * var(--mm)) calc(var(--pl) * var(--mm));
+    border: 0;
+    border-radius: 4px;
+    background: none;
+    color: var(--content);
+    font: 400 calc(var(--font) * var(--mm)) / 1 "StickerText", "Bungee", "Arial Black", Arial, sans-serif;
+    text-align: center;
+    text-rendering: geometricPrecision;
+    -webkit-text-stroke: 0.04em currentColor;
+    cursor: text;
+}
+
+input.maker-text[data-align="left"] { text-align: left; }
+.maker-text::selection { background: color-mix(in srgb, var(--content) 32%, transparent); color: var(--content); }
+.maker-text::placeholder { color: var(--content); opacity: 0.5; }
+input.maker-text[type="text"]:hover { background: color-mix(in srgb, var(--content) 9%, transparent); }
+input.maker-text[type="text"]:focus-visible { outline: 2px solid color-mix(in srgb, var(--content) 60%, transparent); outline-offset: -2px; }
+
+.maker-icon { padding: 0; border: 0; border-radius: 4px; background: none; color: var(--content); }
+.maker-icon > span { display: grid; place-items: center; border: 2px solid transparent; border-radius: 4px; }
+.maker-icon[data-empty] > span { border: 2px dashed color-mix(in srgb, currentColor 55%, transparent); }
+.maker-icon:hover > span { border-color: color-mix(in srgb, currentColor 80%, transparent); background: color-mix(in srgb, currentColor 9%, transparent); }
+.maker-icon[aria-pressed="true"] > span { border-color: currentColor; }
+.maker-icon:focus-visible { outline: 2px solid currentColor; outline-offset: -1px; }
+.maker-icon .ui-icon { width: min(40%, 34px); height: auto; }
+
+/* Under the compartment that the choices apply to. */
+.maker-mark { height: 3px; margin-top: calc(0.5 * var(--mm) + 4px); border-radius: 2px; background: var(--accent); }
+
+.maker-note { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 0.25rem 0.5rem; min-height: 44px; padding: 0 0 4px; color: var(--text); font-size: 0.875rem; text-align: center; }
+.maker-warning { padding: 0.25rem 0.9rem; border-radius: 999px; background: var(--warn-soft); color: var(--warn); line-height: 1.35; }
+
+.maker-offer {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.6rem;
+    min-height: 40px;
+    padding: 0.2rem 1rem;
+    border: 0;
+    border-radius: 999px;
+    background: var(--surface);
+    box-shadow: var(--shadow-1);
+    font-weight: 600;
+}
+
+.maker-offer:hover { background: var(--hover); }
+/* The drawing is black, so it is always on white. */
+.maker-offer img { width: 42px; height: 24px; padding: 2px 4px; border-radius: 6px; background: #fff; object-fit: contain; }
+
+/* ---------- Bar: what is on the stage, and what to do with it ---------- */
+.maker-bar { container: maker-bar / inline-size; display: flex; align-items: center; gap: 0.5rem; min-height: 64px; padding: 0.5rem 1rem 0.5rem 1.25rem; }
+.maker-says { display: grid; flex: 1; min-width: 5.5rem; line-height: 1.35; }
+.maker-says [data-message] { color: var(--text); }
+[data-suggesting] .maker-says .hint { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+[data-editing] .maker-stage { box-shadow: inset 0 0 0 3px var(--accent); }
+[data-editing] .maker-bar { background: var(--accent-soft); }
+[data-editing] .maker-says strong { color: var(--accent); }
+[data-editing] .maker-says .hint { color: var(--text); }
+
+/* Always as wide as five pictures, so they stay in one place; without the room, the last ones drop out. */
+.maker-suggestions { display: flex; flex: 0 1 244px; flex-wrap: wrap; gap: 6px; height: 44px; min-width: 0; overflow: hidden; }
+.maker-suggestions button { flex: none; width: 44px; height: 44px; padding: 5px; border: 0; cursor: pointer; }
+.maker-suggestions button:hover { box-shadow: inset 0 0 0 2px var(--line-strong); }
+.maker-suggestions button[aria-pressed="true"] { box-shadow: inset 0 0 0 2px var(--accent); }
+
+/* Only the pictures of the quiet actions; their names are in the labels. */
+@container maker-bar (max-width: 760px) {
+    [data-editing] .maker-quiet { width: 44px; padding: 0; }
+    [data-editing] .maker-quiet span { display: none; }
+}
+
+@container maker-bar (max-width: 620px) {
+    .maker-suggestions { flex-basis: 194px; }
+    .maker-quiet { width: 44px; padding: 0; }
+    .maker-quiet span { display: none; }
+}
+
+/* ---------- Choices ---------- */
+.maker-starters { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; padding: 0.75rem 1.25rem 0; }
+.maker-starters .chip { min-height: 40px; }
+.maker-starters .ui-icon { width: 18px; height: 18px; }
+
+.maker-choices { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0.6rem; padding: 0.75rem 1.25rem 0; }
+
+.maker-size { display: flex; flex-wrap: wrap; align-items: center; gap: 0.6rem; }
+.maker-size .segmented { flex: 50 1 19rem; }
+.maker-size .segmented button { padding-inline: 0.4rem; }
+/* On a line of their own these two fill it. */
+.maker-toggles { display: flex; flex: 1 0 auto; gap: 0.6rem; max-width: 100%; }
+.maker-toggle { flex: 1 1 auto; justify-content: space-between; min-width: 0; }
+.maker-toggle .ui-icon { width: 16px; height: 16px; color: var(--muted); transform: rotate(90deg); }
+.maker-toggle[aria-expanded="true"] { background: var(--hover); }
+.maker-toggle[aria-expanded="true"] .ui-icon { transform: rotate(-90deg); }
+
+.maker-measures { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 1.25rem; }
+.maker-measure { display: inline-flex; align-items: center; gap: 0.5rem; }
+.maker-measure input[type="number"] { width: 6rem; }
+
+.maker-panel { padding: 0.9rem; border-radius: var(--r-m); background: var(--sunken); }
+.maker-panel .segmented, .maker-panel .stepper, .maker-panel .chip:not([aria-pressed="true"]) { background: var(--hover); }
+
+.maker-shapes { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 0.5rem; padding: 0.5rem; }
+.maker-shape-picture { display: grid; place-items: center; width: 100%; height: 4.2rem; padding: 0.9rem; border-radius: 10px; background: var(--stage); }
+
+.maker-style { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 1.1rem 1.5rem; }
+.maker-wide { grid-column: 1 / -1; }
+.maker-swatches { display: flex; flex-wrap: wrap; align-items: center; gap: 0.35rem; }
+.maker-swatches .chip { min-height: 40px; margin-left: 0.35rem; }
+
+.maker-swatch { width: 44px; height: 44px; padding: 3px; border: 2px solid transparent; border-radius: 50%; background: none; }
+.maker-swatch[aria-pressed="true"] { border-color: var(--accent); }
+.maker-swatch span { display: grid; place-items: center; height: 100%; border-radius: 50%; box-shadow: inset 0 0 0 1px rgb(127 138 155 / 60%); font: 400 0.95rem/1 "StickerText", system-ui, sans-serif; }
+
+.maker-color { display: inline-flex; align-items: center; gap: 0.6rem; margin-right: 1rem; cursor: pointer; }
+.maker-color input { width: 56px; height: 44px; padding: 3px; border: 1px solid var(--line-strong); border-radius: var(--r-s); background: var(--surface); cursor: pointer; }
+
+.maker-layouts { display: grid; grid-template-columns: repeat(auto-fit, minmax(58px, 1fr)); gap: 0.25rem; }
+.maker-layouts .tile { align-content: center; min-height: 44px; padding: 0.4rem; }
+.maker-layouts svg { width: 100%; fill: var(--surface); }
+.maker-layouts .maker-picture-plate { fill: var(--text); }
+
+.maker-icons { position: relative; padding: 0.75rem 1.25rem; }
+/* The screw button shares the row with the picker's search field. */
+.maker-screws { position: absolute; top: 0.75rem; right: 1.25rem; width: 9.6rem; padding: 0; }
+.maker-screws:not([hidden]) + div .icon-picker-top { margin-right: 10rem; }
+
+@media (max-width: 720px) {
+    .maker-stage { --room: 130px; min-height: 200px; padding: 40px 0.6rem 0; }
+    .maker-note { min-height: 56px; padding: 9px 0 4px; font-size: 0.8rem; }
+    .maker-bar { gap: 0.35rem; padding: 0.5rem 0.75rem; }
+    .maker-suggestions { flex: 1; }
+    .maker-starters, .maker-choices, .maker-icons { padding-inline: 0.75rem; }
+    .maker-screws { right: 0.75rem; width: 44px; }
+    .maker-screws span { display: none; }
+    .maker-screws:not([hidden]) + div .icon-picker-top { margin-right: 48px; }
+    .maker-starters .hint { display: none; }
+    .maker-starters .chip, .maker-offer { min-height: 44px; }
+    .maker-size > .field-label { display: none; }
+    .maker-size .segmented { flex-basis: 100%; }
+    .maker-size .segmented button { min-height: 44px; }
+    .maker-panel .segmented button, .maker-panel .stepper button { min-height: 44px; }
+    .maker-panel .stepper button { width: 44px; }
+    .maker-shapes { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .maker-shape-picture { padding: 0.7rem 0.4rem; }
+    .maker-layouts { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+
+    /* Four suggestions, or a message, need the room of these. */
+    [data-suggesting] :is(.maker-quiet, .maker-roomy), .maker-bar:has([data-message]) .maker-quiet { display: none; }
+
+    /* The keyboard is open: the label, the best icons and the button. */
+    [data-tight] .maker-stage { min-height: 0; padding-top: 12px; }
+    [data-tight] .maker-note { min-height: 12px; }
+    [data-tight] .maker-undo { display: none; }
+}
