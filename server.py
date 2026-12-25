@@ -30,7 +30,7 @@ import uvicorn
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.datastructures import MutableHeaders
 from uvicorn.protocols.http.h11_impl import H11Protocol
@@ -125,9 +125,10 @@ def _cache_policy(request: Request, status: int) -> str:
     if path.startswith("/icons/") and "/community_" not in path:
         # The page changes v whenever the icon catalog changes.
         return "public, max-age=86400, immutable" if request.query_params.get("v") else "no-cache"
-    if path.startswith("/assets/") and not path.startswith(("/assets/js/", "/assets/css/")):
-        return "public, max-age=86400"
-    return "no-cache"
+    if path.startswith(("/assets/js/", "/assets/css/")):
+        # Only for the current v: a proxy must not remember this file as the next version's.
+        return "public, max-age=86400, immutable" if request.query_params.get("v") == assets_version() else "no-cache"
+    return "public, max-age=86400" if path.startswith("/assets/") else "no-cache"
 
 
 class Doors:
@@ -192,11 +193,11 @@ async def invalid_request(request: Request, error: RequestValidationError):
     return JSONResponse(status_code=422, content={"detail": "The request is not valid."})
 
 
-def get_icon_catalog():
-    """The icon files and a version that changes when one is added, edited, renamed or removed."""
+def _catalog(folder: Path, suffix: str) -> tuple[list[str], str]:
+    """The files in a folder and a fingerprint that changes when one is added, edited, renamed or removed."""
     entries = []
-    for path in ICONS_FOLDER.iterdir():
-        if path.suffix.lower() != ".svg" or not path.is_file():
+    for path in folder.iterdir():
+        if path.suffix.lower() != suffix or not path.is_file():
             continue
         try:
             info = path.stat()
@@ -206,7 +207,17 @@ def get_icon_catalog():
         entries.append((path.name, info.st_size, info.st_mtime_ns))
     entries.sort()
     fingerprint = hashlib.sha256(json.dumps(entries).encode("utf-8")).hexdigest()[:16]
-    return [entry[0] for entry in entries], f"{len(entries)}-{fingerprint}"
+    return [entry[0] for entry in entries], fingerprint
+
+
+def get_icon_catalog():
+    icons, fingerprint = _catalog(ICONS_FOLDER, ".svg")
+    return icons, f"{len(icons)}-{fingerprint}"
+
+
+def assets_version() -> str:
+    """One version for all scripts and styles, because they only work together."""
+    return "-".join(_catalog(BASE_DIR / "assets" / kind, f".{kind}")[1][:8] for kind in ("js", "css"))
 
 
 @app.get("/api/icons")
@@ -246,13 +257,20 @@ app.mount("/icons", IconFiles(directory=ICONS_FOLDER))
 app.mount("/assets", StaticFiles(directory=BASE_DIR / "assets"))
 
 
+@app.api_route("/", methods=["GET", "HEAD"])
+def page():
+    """The page asks for each script and style by version. Without it, a browser or
+    Cloudflare that keeps files for hours would mix old and new ones after an update."""
+    html = (BASE_DIR / "index.html").read_text(encoding="utf-8")
+    return HTMLResponse(re.sub(r'(="/assets/(?:js|css)/[^"?]+)"', rf'\1?v={assets_version()}"', html))
+
+
 def _serve_file(route: str, filename: str) -> None:
     @app.api_route(route, methods=["GET", "HEAD"])
     async def serve():
         return FileResponse(BASE_DIR / filename)
 
 
-_serve_file("/", "index.html")
 _serve_file("/favicon.ico", "favicon.svg")
 _serve_file("/favicon.svg", "favicon.svg")
 _serve_file("/AppIcon.png", "AppIcon.png")
