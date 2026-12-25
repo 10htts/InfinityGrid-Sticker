@@ -7,6 +7,7 @@ import asyncio
 import http.client
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -164,6 +165,33 @@ class AnswerTests(ServerTestCase):
         for path in (f"/icons/{item['filename']}?v=1", f"/icons//{item['filename']}?v=1"):
             response = await self.public(path)
             self.assertEqual((response.status_code, response.headers["cache-control"]), (200, "no-cache"))
+
+    async def test_an_update_never_mixes_old_and_new_scripts(self):
+        def files(html):
+            return re.findall(r'(?:src|href)="(/assets/(?:js|css)/[^"]+)"', html)
+
+        page = await self.public("/")
+        listed = files((server.BASE_DIR / "index.html").read_text(encoding="utf-8"))
+        self.assertEqual(files(page.text), [f"{path}?v={server.assets_version()}" for path in listed])
+        self.assertGreater(len(listed), 25)
+        for path in files(page.text):
+            response = await self.public(path)
+            self.assertEqual((response.status_code, response.headers["cache-control"]),
+                             (200, "public, max-age=86400, immutable"), path)
+        head = await self.public("/", "HEAD")
+        self.assertEqual((head.status_code, head.headers["cache-control"]), (200, "no-cache"))
+        # Nobody can make a proxy keep this file as if it belonged to another version.
+        self.assertEqual((await self.public(f"{listed[-1]}?v=next")).headers["cache-control"], "no-cache")
+
+        with tempfile.TemporaryDirectory() as folder, patch.object(server, "BASE_DIR", Path(folder)):
+            for kind in ("js", "css"):
+                (Path(folder) / "assets" / kind).mkdir(parents=True)
+                (Path(folder) / "assets" / kind / f"a.{kind}").write_text("1")
+            versions = {server.assets_version()}
+            for kind in ("js", "css"):
+                (Path(folder) / "assets" / kind / f"a.{kind}").write_text("22")
+                versions.add(server.assets_version())
+            self.assertEqual(len(versions), 3)
 
     async def test_the_list_is_made_once_for_each_version(self):
         await self.request("POST", "/api/community/icons", json=ICON)

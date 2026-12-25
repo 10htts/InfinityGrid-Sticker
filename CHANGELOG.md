@@ -64,6 +64,8 @@ The format is based on Keep a Changelog and this project follows Semantic Versio
 
 ### Fixed
 - 3MF export failed or produced duplicate resource IDs with current Build123d versions.
+- After an update, a browser behind Cloudflare could mix old and new scripts for up to 4 hours. The
+  page now asks for every script and style by version.
 
 ### Removed
 - The `/api/export_*` endpoints, and Build123d on the server.
