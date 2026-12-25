@@ -76,7 +76,11 @@ function loadApp({ globals = {}, storage: initialStorage = {}, elements = {} } =
             removeItem: key => storage.delete(key),
             clear: () => storage.clear()
         },
-        setTimeout,
+        // Long UI timers (notices) must not keep the test process alive.
+        setTimeout: (callback, delay, ...args) => {
+            const timer = setTimeout(callback, delay, ...args);
+            return delay > 1000 ? timer.unref() : timer;
+        },
         clearTimeout,
         setInterval,
         clearInterval,
@@ -109,8 +113,12 @@ function loadApp({ globals = {}, storage: initialStorage = {}, elements = {} } =
     });
     context.window = context;
     context.addEventListener = (name, callback) => listeners.set(`window:${name}`, callback);
-    const source = fs.readFileSync(path.join(__dirname, '..', 'assets', 'js', 'app.js'), 'utf8');
-    vm.runInContext(source, context, { filename: 'assets/js/app.js' });
+    // Load exactly the scripts the page loads, in the same order.
+    const root = path.join(__dirname, '..');
+    const page = fs.readFileSync(path.join(root, 'index.html'), 'utf8');
+    for (const [, file] of page.matchAll(/<script src="\/(assets\/js\/[^"?]+)/g)) {
+        vm.runInContext(fs.readFileSync(path.join(root, file), 'utf8'), context, { filename: file });
+    }
     return {
         context,
         evaluate: code => vm.runInContext(code, context),

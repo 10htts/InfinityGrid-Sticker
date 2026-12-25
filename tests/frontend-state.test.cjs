@@ -235,7 +235,7 @@ function editorApp(options = {}) {
         app.elements[id] = app.makeElement();
         app.elements[id].id = id;
     }
-    for (const name of ['renderSizeSelector', 'renderLayoutSelectors', 'renderZoneEditor', 'renderCanvas', 'renderIconZonePanel']) {
+    for (const name of ['renderSizeSelector', 'renderShapeSelector', 'renderLayoutSelectors', 'renderZoneEditor', 'renderCanvas', 'renderIconZonePanel']) {
         app.context[name] = () => {};
     }
     app.context.generateSVGString = async () => '<svg></svg>';
@@ -263,7 +263,7 @@ test('declining discard keeps changed editor open and preserves unsaved text', (
     app.context.updateText(0, 'Keep this edit');
     assert.equal(app.context.hasUnsavedChanges(), true);
     app.context.closeEditor();
-    assert.deepEqual(prompts, ['Discard unsaved changes to this tag?']);
+    assert.deepEqual(prompts, ['Discard unsaved changes to this label?']);
     assert.equal(app.elements.editorModal.classList.contains('active'), true);
     assert.equal(app.state.editingId, 'existing');
     assert.equal(app.state.texts[0], 'Keep this edit');
@@ -469,7 +469,7 @@ test('geometry export retries only 429/503, caps Retry-After, and marks exhauste
                 assert.equal(signal.aborted, false);
             }
         }),
-        error => error.name === 'ExportHttpError' && error.status === 503 && error.noGeometryFallback === true
+        error => error.name === 'ExportHttpError' && error.status === 503 && error.message === 'busy'
     );
     assert.equal(calls, 4, 'one initial request plus three retries');
     assert.deepEqual(waits, [15000, 15000, 15000], 'Retry-After is capped at 15 seconds');
@@ -498,24 +498,28 @@ test('aborting export backoff prevents another request', async () => {
     assert.equal(calls, 1);
 });
 
-test('429/503 and timeout errors do not fall through to another geometry mode', async () => {
-    let calls = 0;
-    let vectorAttempts = 0;
+test('a CAD export sends the printed colors and never retries with other geometry', async () => {
+    const bodies = [];
+    let status = 200;
     const app = loadApp({ globals: {
-        FormData: class { append() {} },
-        fetch: async () => {
-            calls += 1;
-            return new Response('unavailable', { status: 503 });
+        FormData: class { constructor() { this.fields = {}; } append(key, value) { this.fields[key] = value; } },
+        fetch: async (url, options) => {
+            bodies.push([url, options.body.fields]);
+            return status === 200 ? new Response('file') : Response.json({ detail: 'Label 1 could not be built.' }, { status });
         }
     } });
-    app.context.generateContourSVGString = async () => '<svg></svg>';
-    app.context.generateSVGString = async () => { vectorAttempts += 1; return '<svg></svg>'; };
-    await assert.rejects(
-        app.context.buildSTEPBlobWithFallback(tag(), { width: 34.5, height: 10.5 }, 'flush', 'compat'),
-        error => error.status === 503 && error.noGeometryFallback === true
-    );
-    assert.equal(calls, 4);
-    assert.equal(vectorAttempts, 0);
+    let traces = 0;
+    app.context.generateContourSVGString = async () => { traces += 1; return '<svg></svg>'; };
+    await app.context.getTagCadBlob(tag('x', { contentColor: '#ff3366', labelShape: 'cullenect' }), '3mf', 'raised');
+    assert.equal(bodies[0][0], '/api/export_3mf');
+    assert.equal(bodies[0][1].base_color, '#000000');
+    assert.equal(bodies[0][1].content_color, '#FF3366');
+    assert.equal(bodies[0][1].style, 'raised');
+    assert.equal(bodies[0][1].label_shape, 'cullenect');
+    status = 422;
+    await assert.rejects(app.context.getTagCadBlob(tag(), 'step'), { message: 'Label 1 could not be built.' });
+    assert.equal(bodies.length, 2);
+    assert.equal(traces, 2);
 });
 
 test('batch export snapshots inputs and reports every failed item', async () => {

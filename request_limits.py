@@ -46,7 +46,7 @@ DEFAULT_MAX_REQUEST_BYTES = DEFAULT_MAX_SVG_BYTES + DEFAULT_MULTIPART_OVERHEAD_B
 DEFAULT_EXPORT_RATE_PER_MINUTE = 12.0
 DEFAULT_EXPORT_BURST = 8
 DEFAULT_EXPORT_RATE_MAX_KEYS = 1024
-EXPORT_PATHS = frozenset({"/api/export_step", "/api/export_3mf"})
+EXPORT_PATHS = frozenset({"/api/export_step", "/api/export_3mf", "/api/export_batch"})
 _DECIMAL_BYTES = re.compile(rb"^[0-9]+$")
 _DISABLED_VALUES = frozenset({"0", "off", "disabled", "none", "false"})
 

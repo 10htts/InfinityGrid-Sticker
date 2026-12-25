@@ -1,11 +1,33 @@
-# Project validation - 2026-09-07
+# Project validation
+
+## 2026-12-24: export engine and interface rewrite
+
+Environment: Linux, Python 3.13 locally and 3.12 in Docker, Node.js 24, Build123d 0.15.
+
+| Check | Result |
+| --- | --- |
+| Before the rewrite | Native 3MF tests failed (`Duplicate Resource ID`); one of four sample labels hit the 75 s limit. |
+| Single exports, same four labels | 3MF 1.1-1.7 s, STEP 1.4-2.3 s. |
+| 50-label plate, container with 1 CPU and 768 MB | 47.5 s, 391 MB peak, no OOM. The browser sends at most 40 labels per request. |
+| 12 detailed STEP labels, same container | 20.4 s, 17 MB (server limit 24 MB). |
+| Cullenect shape | Size and volume match the published OpenSCAD model for 1, 2 and 3 units; meshes are watertight. Fit in a printed socket was not tested. |
+| Automated tests | See the commands in the root README. |
+| `scripts/qualify_docker.py` | Passed. |
+| Browser (Chromium), 1280x800 and 390x844, light and dark | Add from a list, icon picker, delete/undo, and all four collection exports work. |
+
+Not covered: opening files in a slicer, a physical print, Firefox and Safari.
+
+The section below describes the version before this rewrite. Its notes on
+raster-to-rectangles geometry and the vector fallback no longer apply.
+
+## 2026-09-07
 
 The local application was reviewed and improved across label correctness, storage,
 exports, rendering, and desktop/mobile usability. This report records local
 validation; deployment acceptance requires checking the running release separately.
 The Clear All workflow now explicitly covers the entire persisted collection.
 
-## Findings addressed
+### Findings addressed
 
 | Area | Confirmed issue | Result |
 | --- | --- | --- |
@@ -24,7 +46,7 @@ The Clear All workflow now explicitly covers the entire persisted collection.
 | Export feedback | Busy responses and collection changes could interrupt or alter a batch. | Bounded retries honor Retry-After for 429/503; the 90-second request deadline includes response consumption. Batch inputs are copied and item failures are reported. |
 | Release gate | Docker publication was independent of tests. | Publishing now depends on a reusable GitHub Actions validation job. A dedicated Docker qualification script checks formats/styles, request limits, and resource usage. |
 
-## Validation evidence
+### Validation evidence
 
 Lettering correction follow-up: 31 frontend tests and all three native geometry
 tests passed. Browser previews now show solid glyphs. The bundled font's H/I/L/M
@@ -70,7 +92,7 @@ trips were verified, but the browser's final saved download files were not read
   downloaded 3MF. File-picker upload, clipboard/share, and batch CAD ZIPs were not exercised
 end to end in this pass.
 
-## Remaining qualification
+### Remaining qualification
 
 1. **Slicer project settings.** Bambu Studio reported an invalid project-settings
    warning and offered geometry-only import. Strict 3MF validity and white-part

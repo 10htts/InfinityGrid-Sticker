@@ -7,6 +7,10 @@ const CONFIG = {
         '2u': { height: 10.5, width: 76.5, label: '2 Units' },
         '3u': { height: 10.5, width: 118.5, label: '3 Units' }
     },
+    labelShapes: {
+        classic: { label: 'InfinityGrid', hint: 'Slides in by its side tabs.' },
+        cullenect: { label: 'Cullenect', hint: 'Clips into bins with a Cullenect label socket.' }
+    },
     leftLayouts: {
         '0': { label: 'None', hint: 'No icon', iconKey: 'none', iconCount: 0 },
         '1': { label: '1 Icon', hint: 'Single icon', iconKey: 'single', iconCount: 1 },
@@ -28,16 +32,6 @@ const CONFIG = {
 let ICONS_FILES = [];
 let ICONS_CACHE_TOKEN = String(Date.now());
 const MAX_ICON_PICKER_TOKENS = 5;
-
-// Build hierarchical structure from flat file list
-// Supports both 2-part (category_name) and 3-part (category_subcategory_name) naming
-function buildIconTree(files) {
-    return buildIconTreeFromCatalog(buildIconCatalog(files));
-}
-
-function capitalize(str) {
-    return str.charAt(0).toUpperCase() + str.slice(1).toLowerCase();
-}
 
 function formatDisplayName(name) {
     // Convert underscores and dashes to spaces, then title case
@@ -101,31 +95,9 @@ function buildIconIndex(catalog) {
     return index;
 }
 
-function buildIconTreeFromCatalog(catalog) {
-    const tree = {};
-
-    catalog.forEach(icon => {
-        if (!tree[icon.categoryLabel]) {
-            tree[icon.categoryLabel] = {};
-        }
-        if (!tree[icon.categoryLabel][icon.subcategoryLabel]) {
-            tree[icon.categoryLabel][icon.subcategoryLabel] = [];
-        }
-        tree[icon.categoryLabel][icon.subcategoryLabel].push({
-            name: icon.name,
-            displayName: icon.displayName,
-            filename: icon.filename,
-            svg: icon.svg
-        });
-    });
-
-    return tree;
-}
-
 // Build the icon structures from files (will be populated by scanner or localStorage)
 let ICONS_CATALOG = buildIconCatalog(ICONS_FILES);
 let ICONS_BY_FILENAME = buildIconIndex(ICONS_CATALOG);
-let ICONS_DATA = buildIconTreeFromCatalog(ICONS_CATALOG);
 let ICON_PICKER_STATE = {};
 
 // ============================================
@@ -135,6 +107,7 @@ let state = {
     tags: [],
     editingId: null,
     currentSize: '1u',
+    labelShape: 'classic',
     leftLayout: '1',
     rightLayout: '1',
     icons: [null, null], // Up to 2 icons
@@ -145,10 +118,6 @@ let state = {
     selectedZone: null // {type:'icon', index:0}, {type:'text', index:0}, or null
 };
 
-const TAG_LONG_PRESS_MS = 550;
-let _tagPreviewPressTimer = null;
-let _tagPreviewPressTriggered = false;
-let _tagPreviewPressTagId = null;
 let _jsonExportText = '';
 let _jsonExportFilename = '';
 let _zoneEditSnapshot = null;
@@ -156,7 +125,10 @@ let _zoneEditDirty = false;
 let _singleExportBusy = false;
 let _batchExportBusy = false;
 let _batchExportStatus = { message: '', tone: 'info' };
-let _batchExportFormatSelection = '3mf';
+let _batchOptions = { output: 'plate', style: 'flush', bed: '256x256' };
+let _batchAbort = null;
+let _noticeTimer = null;
+const _selectedIds = new Set();
 let _saveBusy = false;
 let _editorBaseline = '';
 let _iconSearchTimer = null;
@@ -186,6 +158,7 @@ function normalizeTag(tag) {
     const normalized = {};
     for (const [key, choices, fallback] of [
         ['size', CONFIG.baseSizes, '1u'],
+        ['labelShape', CONFIG.labelShapes, 'classic'],
         ['leftLayout', CONFIG.leftLayouts, '1'],
         ['rightLayout', CONFIG.rightLayouts, '1']
     ]) {
@@ -230,7 +203,7 @@ function normalizeTag(tag) {
     return normalized;
 }
 
-function showNotice(message, tone = 'info') {
+function showNotice(message, tone = 'info', action = null) {
     let notice = document.getElementById('appNotice');
     if (!notice) {
         notice = document.createElement('div');
@@ -243,15 +216,50 @@ function showNotice(message, tone = 'info') {
     notice.replaceChildren();
     const text = document.createElement('span');
     text.textContent = message;
+    notice.append(text);
+    if (action) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'btn btn-sm';
+        button.textContent = action.label;
+        button.onclick = () => { notice.hidden = true; action.run(); };
+        notice.append(button);
+    }
     const dismiss = document.createElement('button');
     dismiss.type = 'button';
-    dismiss.className = 'notice-dismiss';
+    dismiss.className = 'btn-icon';
     dismiss.setAttribute('aria-label', 'Dismiss notification');
     dismiss.textContent = '×';
     dismiss.onclick = () => { notice.hidden = true; };
-    notice.append(text, dismiss);
+    notice.append(dismiss);
     notice.dataset.tone = tone;
     notice.hidden = !message;
+    clearTimeout(_noticeTimer);
+    // Errors stay until dismissed; an undo offer stays longer than a confirmation.
+    if (tone !== 'error') _noticeTimer = setTimeout(() => { notice.hidden = true; }, action ? 10000 : 5000);
+}
+
+/** Persist and show a new collection. Returns false, changing nothing, on failure. */
+function commitTags(tags) {
+    if (!saveToStorage(tags)) return false;
+    _collectionRevision++;
+    state.tags = tags;
+    renderDashboard();
+    return true;
+}
+
+function offerUndo(message, previousTags) {
+    const revision = _collectionRevision;
+    showNotice(message, 'success', {
+        label: 'Undo',
+        run: () => {
+            if (revision !== _collectionRevision) {
+                showNotice('Your labels changed since then, so this can no longer be undone.', 'error');
+            } else if (commitTags(previousTags)) {
+                showNotice('Undone.', 'success');
+            }
+        }
+    });
 }
 
 function loadFromStorage() {
@@ -339,14 +347,14 @@ function pumpPreviewQueue() {
         }
         job.started = true;
         _previewActive++;
-        Promise.resolve().then(() => generateSVGString(job.tag)).then(svgString => {
+        Promise.resolve().then(() => generateSVGString(withPrintColors(job.tag))).then(svgString => {
             if (job.generation !== _previewGeneration) return;
             const currentTag = state.tags.find(tag => tag.id === job.id);
             if (currentTag !== job.tag) return;
-            currentTag.preview = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svgString);
+            currentTag.preview = svgToDataUrl(svgString);
             currentTag.previewVersion = PREVIEW_SCHEMA_VERSION;
             const img = document.querySelector(`img[data-tag-id="${job.id}"]`);
-            if (img) img.src = currentTag.preview;
+            if (img) { img.src = currentTag.preview; img.hidden = false; }
         }).catch(error => {
             if (job.generation === _previewGeneration) console.error('Preview generation failed for tag:', job.id, error);
         }).finally(() => {
@@ -474,16 +482,12 @@ async function refreshIcons() {
     }
 }
 
-// Rebuild ICONS_DATA from ICONS_FILES
+// Rebuild the icon catalog from ICONS_FILES
 function rebuildIconTree({ preservePickerState = false } = {}) {
     const pickerStateSnapshot = preservePickerState ? cloneIconPickerState() : null;
     ICONS_CATALOG = buildIconCatalog(ICONS_FILES);
     ICONS_BY_FILENAME = buildIconIndex(ICONS_CATALOG);
     ICON_PICKER_STATE = pickerStateSnapshot || {};
-    const tree = buildIconTreeFromCatalog(ICONS_CATALOG);
-    // Update the global ICONS_DATA
-    Object.keys(ICONS_DATA).forEach(key => delete ICONS_DATA[key]);
-    Object.assign(ICONS_DATA, tree);
     // Update icon count display
     updateIconCount();
 }
@@ -492,7 +496,7 @@ function rebuildIconTree({ preservePickerState = false } = {}) {
 function updateIconCount() {
     const countEl = document.getElementById('iconCount');
     if (countEl) {
-        countEl.textContent = ICONS_FILES.length > 0 ? `${ICONS_FILES.length} icons` : '';
+        countEl.textContent = ICONS_FILES.length || '';
     }
 }
 
@@ -501,11 +505,6 @@ function updateIconCount() {
 // ============================================
 function generateId() {
     return Date.now().toString(36) + Math.random().toString(36).substr(2);
-}
-
-function getAspectRatio(sizeKey) {
-    const size = CONFIG.baseSizes[sizeKey];
-    return `${size.width} / ${size.height}`;
 }
 
 function escapeHtml(text) {
@@ -520,33 +519,50 @@ function escapeInlineJs(text) {
         .replace(/'/g, "\\'");
 }
 
-function generateTagName() {
-    const parts = [];
-    const leftConfig = CONFIG.leftLayouts[state.leftLayout];
-    const rightConfig = CONFIG.rightLayouts[state.rightLayout];
-
-    // Add icon names (use display-friendly format)
-    for (let i = 0; i < leftConfig.iconCount; i++) {
-        if (state.icons[i]) {
-            // Convert name like "jst-xh" to "JST XH"
-            const displayName = state.icons[i].name.replace(/-/g, ' ').toUpperCase();
-            parts.push(displayName);
-        }
-    }
-
-    // Add text content
-    for (let i = 0; i < rightConfig.textCount; i++) {
-        if (state.texts[i] && state.texts[i].trim()) {
-            parts.push(state.texts[i].trim());
-        }
-    }
-
-    return parts.length > 0 ? parts.join(' - ') : 'Untitled';
+/** Name built from the icons and text a layout actually shows. */
+function buildTagName(tag) {
+    const icons = tag.icons.slice(0, CONFIG.leftLayouts[tag.leftLayout].iconCount).filter(Boolean).map(getIconDisplayName);
+    const texts = tag.texts.slice(0, CONFIG.rightLayouts[tag.rightLayout].textCount).map(text => (text || '').trim()).filter(Boolean);
+    const used = new Set(texts.map(text => text.toLowerCase()));
+    return [...texts, ...icons.filter(name => !used.has(name.toLowerCase()))].join(' - ') || 'Untitled';
 }
 
-function getIconPath(icon) {
-    const filename = icon.filename || icon.svg;
-    return buildIconUrl(filename);
+function generateTagName() {
+    return buildTagName(state);
+}
+
+const DEFAULT_PRINT_COLORS = { base: '#000000', content: '#FFFFFF' };
+
+/** #rrggbb for any colour the app accepts (backups may hold names or short hex). */
+function toHexColor(color, fallback) {
+    if (/^#[0-9a-f]{6}$/i.test(color || '')) return color.toUpperCase();
+    if (!color || !_textMeasureCtx) return fallback;
+    _textMeasureCtx.fillStyle = fallback;
+    _textMeasureCtx.fillStyle = color;
+    const parsed = String(_textMeasureCtx.fillStyle);
+    return /^#[0-9a-f]{6}$/i.test(parsed) ? parsed.toUpperCase() : fallback;
+}
+
+function getPrintColors(tag) {
+    return {
+        base: toHexColor(tag.backgroundColor, DEFAULT_PRINT_COLORS.base),
+        content: toHexColor(tag.contentColor, DEFAULT_PRINT_COLORS.content)
+    };
+}
+
+/** The same label with the colours it is printed in, for previews. */
+function withPrintColors(tag) {
+    const { base, content } = getPrintColors(tag);
+    return { ...tag, backgroundColor: base, contentColor: content };
+}
+
+function svgToDataUrl(svg) {
+    return 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
+}
+
+/** Picture of the physical label: base plate with its side tabs around the face. */
+function renderPlateHtml(tag, face) {
+    return `<div class="label-plate" data-shape="${tag.labelShape || 'classic'}" style="--w:${CONFIG.baseSizes[tag.size].width};--base:${getPrintColors(tag).base}"><div class="label-face">${face}</div></div>`;
 }
 
 function buildIconUrl(filename, bustCache = false) {
@@ -561,7 +577,7 @@ function buildIconUrl(filename, bustCache = false) {
 
 function getIconDisplayName(icon) {
     if (!icon) return '?';
-    return icon.name.replace(/-/g, ' ').toUpperCase();
+    return getIconMetadata(icon.filename)?.displayName || formatDisplayName(icon.name);
 }
 
 function getIconMetadata(filename) {
@@ -698,21 +714,13 @@ function getSelectedExportStyle() {
     return value === 'raised' ? 'raised' : 'flush';
 }
 
-function getSelectedBatchExportFormat() {
-    const select = document.getElementById('batchExportFormat');
-    const value = select ? String(select.value || '').toLowerCase() : _batchExportFormatSelection;
-    if (value === 'step' || value === 'svg' || value === '3mf') {
-        _batchExportFormatSelection = value;
-        return value;
-    }
-    return _batchExportFormatSelection;
+function updateBatchOption(key, value) {
+    _batchOptions = { ..._batchOptions, [key]: value };
+    syncBatchExportControls();
 }
 
-function rememberBatchExportFormat(value) {
-    const normalized = String(value || '').toLowerCase();
-    if (normalized === 'step' || normalized === 'svg' || normalized === '3mf') {
-        _batchExportFormatSelection = normalized;
-    }
+function getExportTags() {
+    return _selectedIds.size ? state.tags.filter(tag => _selectedIds.has(tag.id)) : state.tags;
 }
 
 function setSingleExportStatus(message = '', tone = 'info') {
@@ -746,24 +754,27 @@ function setSingleExportBusyState(isBusy, message = '') {
 }
 
 function syncBatchExportControls() {
-    const btn = document.getElementById('exportAllBtn');
-    const select = document.getElementById('batchExportFormat');
-    const hasTags = state.tags.length > 0;
-
-    if (btn) {
-        btn.disabled = _batchExportBusy || !hasTags;
-        btn.textContent = _batchExportBusy ? 'Working...' : 'Export All';
-        btn.classList.toggle('is-busy', _batchExportBusy);
+    const count = getExportTags().length;
+    const button = document.getElementById('exportAllBtn');
+    if (button) {
+        button.disabled = !_batchExportBusy && !count;
+        button.textContent = _batchExportBusy ? 'Cancel' : _selectedIds.size ? `Export ${count} selected` : `Export all ${count}`;
+        button.classList.toggle('btn-primary', !_batchExportBusy);
     }
-
-    if (select) {
-        select.disabled = _batchExportBusy || !hasTags;
+    for (const [key, id] of [['output', 'batchOutput'], ['style', 'batchStyle'], ['bed', 'batchBed']]) {
+        const select = document.getElementById(id);
+        if (!select) continue;
+        select.value = _batchOptions[key];
+        select.disabled = _batchExportBusy;
     }
+    const bedField = document.getElementById('batchBedField');
+    if (bedField) bedField.hidden = _batchOptions.output !== 'plate';
+    const styleField = document.getElementById('batchStyleField');
+    if (styleField) styleField.hidden = _batchOptions.output === 'svg';
 
     const statusEl = document.getElementById('batchExportStatus');
     if (statusEl) {
         statusEl.textContent = _batchExportStatus.message || '';
-        statusEl.classList.toggle('visible', Boolean(_batchExportStatus.message));
         statusEl.classList.toggle('is-error', _batchExportStatus.tone === 'error');
         statusEl.classList.toggle('is-success', _batchExportStatus.tone === 'success');
     }
@@ -778,131 +789,128 @@ function setBatchExportStatus(message = '', tone = 'info', isBusy = _batchExport
 // ============================================
 // RENDERING FUNCTIONS
 // ============================================
+const UI_ICONS = {
+    copy: '<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h8"/>',
+    trash: '<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v5M14 11v5"/>'
+};
+
+function uiIcon(name) {
+    return `<svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true">${UI_ICONS[name]}</svg>`;
+}
+
+function renderOptions(options, selected) {
+    return Object.entries(options)
+        .map(([value, label]) => `<option value="${value}" ${value === String(selected) ? 'selected' : ''}>${label}</option>`)
+        .join('');
+}
+
+function renderExportDock() {
+    const beds = Object.fromEntries(Object.entries(PRINT_BEDS).map(([key, bed]) => [key, bed.label]));
+    return `
+        <section class="export-dock" aria-label="Export">
+            <div class="export-dock-inner">
+                <div class="field">
+                    <label for="batchOutput">Export as</label>
+                    <select id="batchOutput" onchange="updateBatchOption('output', this.value)">
+                        ${renderOptions({ plate: 'Print plate (one 3MF)', '3mf': 'Separate 3MF files', step: 'STEP files (CAD)', svg: 'SVG outlines' }, _batchOptions.output)}
+                    </select>
+                </div>
+                <div class="field" id="batchBedField">
+                    <label for="batchBed">Print bed</label>
+                    <select id="batchBed" onchange="updateBatchOption('bed', this.value)">${renderOptions(beds, _batchOptions.bed)}</select>
+                </div>
+                <div class="field" id="batchStyleField">
+                    <label for="batchStyle">Surface</label>
+                    <select id="batchStyle" onchange="updateBatchOption('style', this.value)">${renderOptions({ flush: 'Flush', raised: 'Raised' }, _batchOptions.style)}</select>
+                </div>
+                <div id="batchExportStatus" class="status-text" role="status"></div>
+                <button type="button" class="btn btn-primary" id="exportAllBtn" onclick="exportAllTags()">Export</button>
+            </div>
+        </section>`;
+}
+
+function renderTagCard(tag) {
+    const name = escapeHtml(tag.name);
+    const selected = _selectedIds.has(tag.id);
+    const image = `<img data-tag-id="${tag.id}" alt="${name}" ${tag.preview ? `src="${tag.preview}"` : 'hidden'} decoding="async" draggable="false">`;
+    return `
+        <li class="tag-card ${selected ? 'is-selected' : ''}" data-id="${tag.id}">
+            <button type="button" class="tag-stage" onclick="editTag('${tag.id}')" aria-label="Edit ${name}">${renderPlateHtml(tag, image)}</button>
+            <div class="tag-info">
+                <label class="tag-check"><input type="checkbox" class="tag-select" value="${tag.id}" ${selected ? 'checked' : ''}
+                    onchange="toggleTagSelection('${tag.id}', this.checked)" aria-label="Select ${name}"></label>
+                <div class="tag-text">
+                    <div class="tag-name" title="${name}">${name}</div>
+                    <div class="tag-meta">${CONFIG.baseSizes[tag.size].label}${tag.labelShape === 'cullenect' ? ' · Cullenect' : ''}</div>
+                </div>
+                <button type="button" class="btn-icon" onclick="duplicateTag('${tag.id}')" title="Duplicate" aria-label="Duplicate ${name}">${uiIcon('copy')}</button>
+                <button type="button" class="btn-icon" onclick="deleteTag('${tag.id}')" title="Delete" aria-label="Delete ${name}">${uiIcon('trash')}</button>
+            </div>
+        </li>`;
+}
+
 function renderDashboard() {
     const dashboard = document.getElementById('dashboard');
-    const hasTags = state.tags.length > 0;
+    const total = state.tags.length;
     const { filtered, pageCount, visible } = getVisibleTags();
+    const known = new Set(state.tags.map(tag => tag.id));
+    for (const id of _selectedIds) if (!known.has(id)) _selectedIds.delete(id);
+
     const header = `
-                <div class="dashboard-header">
-                    <h2>Your Tags (${state.tags.length})</h2>
-                </div>
-                <div class="dashboard-top-dock">
-                    <div class="dashboard-top-dock-inner">
-                        <div class="dashboard-tools">
-                            <button class="btn btn-secondary btn-sm" onclick="importTagsJSON()" title="Import JSON">Import JSON</button>
-                            <button class="btn btn-secondary btn-sm" onclick="exportTagsJSON()" title="Export JSON">Export JSON</button>
-                            <button class="btn btn-secondary btn-sm" onclick="clearAllTags()" title="Clear all tags from this device" ${hasTags || _unreadStorageData !== null ? '' : 'disabled'}>Clear All</button>
-                        </div>
-                    </div>
-                </div>
-            `;
-    const batchDock = `
-                <div class="batch-export-dock">
-                    <div class="batch-export-dock-inner">
-                        <div class="batch-export-controls">
-                            <div class="batch-format-field">
-                                <label for="batchExportFormat" class="batch-format-label">Batch Format</label>
-                                <select id="batchExportFormat" class="form-select batch-format-select" title="Batch export format" onchange="rememberBatchExportFormat(this.value)">
-                                    <option value="3mf" ${_batchExportFormatSelection === '3mf' ? 'selected' : ''}>3MF</option>
-                                    <option value="step" ${_batchExportFormatSelection === 'step' ? 'selected' : ''}>STEP</option>
-                                    <option value="svg" ${_batchExportFormatSelection === 'svg' ? 'selected' : ''}>SVG</option>
-                                </select>
-                            </div>
-                        </div>
-                        <button class="btn btn-secondary btn-sm" id="exportAllBtn" onclick="exportAllTags()" title="Batch export selected format" ${hasTags ? '' : 'disabled'}>Export All</button>
-                    </div>
-                    <div id="batchExportStatus" class="batch-export-status batch-export-status-dock" aria-live="polite"></div>
-                </div>
-            `;
+        <div class="dashboard-header">
+            <h2>Your labels <span class="count">${total}</span></h2>
+            <div class="button-row">
+                <button type="button" class="btn btn-quiet" onclick="importTagsJSON()">Import</button>
+                <button type="button" class="btn btn-quiet" onclick="exportTagsJSON()" ${total || _unreadStorageData !== null ? '' : 'disabled'}>Back up</button>
+                <button type="button" class="btn btn-quiet" onclick="clearAllTags()" ${total || _unreadStorageData !== null ? '' : 'disabled'}>Clear all</button>
+            </div>
+        </div>`;
 
-    if (!hasTags) {
+    if (!total) {
         dashboard.innerHTML = header + `
-                    <div class="empty-state">
-                        <div class="empty-state-icon">◧</div>
-                        <h3>No Tags Created Yet</h3>
-                        <p>Choose a size, add an icon or text, and export a printable label.</p>
-                        <button type="button" class="btn btn-primary" onclick="openEditor()">+ Create your first tag</button>
-                    </div>
-                ` + batchDock;
-        syncBatchExportControls();
+            <div class="empty-state">
+                ${renderPlateHtml({ size: '1u' }, '<span class="empty-face">M3×8</span>')}
+                <h3>Make your first label</h3>
+                <p>Design one with an icon and text, or paste a list to create a whole drawer at once.</p>
+                <div class="button-row">
+                    <button type="button" class="btn btn-primary" onclick="openEditor()">New label</button>
+                    <button type="button" class="btn" onclick="openBulkModal()">Add from a list</button>
+                </div>
+            </div>`;
         return;
     }
 
-    const collectionTools = `
-                <div class="collection-tools" role="search" aria-label="Search and page through your tags">
-                    <label class="collection-search-label" for="tagSearch">Search tags</label>
-                    <input id="tagSearch" class="form-input collection-search" type="search" value="${escapeHtml(_collectionFilter)}"
-                        placeholder="Search by name or text" autocomplete="off" oninput="updateTagSearch(this.value)">
-                    <label class="collection-page-size-label" for="tagPageSize">Per page</label>
-                    <select id="tagPageSize" class="form-select collection-page-size" onchange="updateTagPageSize(this.value)">
-                        ${COLLECTION_PAGE_SIZE_OPTIONS.map(size => `<option value="${size}" ${_collectionPageSize === size ? 'selected' : ''}>${size}</option>`).join('')}
-                    </select>
-                    <span class="collection-result-count" aria-live="polite">Showing ${filtered.length ? ((_collectionPage - 1) * _collectionPageSize + 1) : 0}–${Math.min(_collectionPage * _collectionPageSize, filtered.length)} of ${filtered.length}</span>
-                </div>`;
+    const start = (_collectionPage - 1) * _collectionPageSize;
+    const tools = `
+        <div class="collection-tools" role="search" aria-label="Search and select labels">
+            <label class="select-shown"><input type="checkbox" id="selectShown" onchange="toggleSelectShown(this.checked)">
+                <span>Select ${_collectionFilter.trim() ? 'matches' : 'all'}</span></label>
+            <input id="tagSearch" type="search" value="${escapeHtml(_collectionFilter)}" aria-label="Search labels"
+                placeholder="Search by name or text" autocomplete="off" oninput="updateTagSearch(this.value)">
+            <div id="selectionActions" class="button-row" hidden>
+                <span id="selectionCount" class="tag-meta"></span>
+                <button type="button" class="btn btn-sm" onclick="clearSelection()">Deselect</button>
+                <button type="button" class="btn btn-sm" onclick="deleteSelectedTags()">Delete</button>
+            </div>
+        </div>`;
 
-    if (!filtered.length) {
-        dashboard.innerHTML = header + collectionTools + `
-                    <div class="empty-state collection-empty-state">
-                        <div class="empty-state-icon">⌕</div>
-                        <h3>No matching tags</h3>
-                        <p>Try a different search or clear the search to view your collection.</p>
-                        <button type="button" class="btn btn-secondary" onclick="updateTagSearch('')">Clear search</button>
-                    </div>
-                ` + batchDock;
-        syncBatchExportControls();
-        return;
-    }
+    const results = filtered.length ? `
+        <ul class="tag-grid">${visible.map(renderTagCard).join('')}</ul>
+        <nav class="collection-pagination" aria-label="Label pages" ${total <= COLLECTION_PAGE_SIZE_OPTIONS[0] ? 'hidden' : ''}>
+            <span aria-live="polite">${start + 1}–${start + visible.length} of ${filtered.length}</span>
+            <button type="button" class="btn btn-sm" id="tagPrevPage" onclick="updateTagPage(${_collectionPage - 1})" ${_collectionPage <= 1 ? 'disabled' : ''}>Previous</button>
+            <span>Page ${_collectionPage} of ${pageCount}</span>
+            <button type="button" class="btn btn-sm" id="tagNextPage" onclick="updateTagPage(${_collectionPage + 1})" ${_collectionPage >= pageCount ? 'disabled' : ''}>Next</button>
+            <label>Per page <select id="tagPageSize" onchange="updateTagPageSize(this.value)">
+                ${renderOptions(Object.fromEntries(COLLECTION_PAGE_SIZE_OPTIONS.map(size => [size, size])), _collectionPageSize)}</select></label>
+        </nav>` : `
+        <div class="empty-state">
+            <h3>No labels match “${escapeHtml(_collectionFilter)}”</h3>
+            <button type="button" class="btn" onclick="updateTagSearch('')">Clear search</button>
+        </div>`;
 
-    const rows = visible.map(tag => {
-        return `
-                <tr data-id="${tag.id}">
-                    <td class="table-preview-cell" data-label="Preview">
-                        <div class="table-preview table-preview-interactive" role="button" tabindex="0"
-                             aria-label="Edit ${escapeHtml(tag.name)}" onkeydown="if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); editTag('${tag.id}'); }"
-                             onclick="handleTagPreviewClick(event, '${tag.id}')"
-                             onpointerdown="startTagPreviewPress(event, '${tag.id}')"
-                             onpointerup="endTagPreviewPress()"
-                             onpointercancel="cancelTagPreviewPress()"
-                             onpointerleave="cancelTagPreviewPress()"
-                             oncontextmenu="handleTagPreviewContext(event, '${tag.id}')">
-                            <img data-tag-id="${tag.id}" alt="${escapeHtml(tag.name)}" ${tag.preview ? `src="${tag.preview}"` : ''} loading="lazy" decoding="async" draggable="false">
-                        </div>
-                    </td>
-                    <td class="table-text-cell" data-label="Name">
-                        <div class="tag-name">${escapeHtml(tag.name)}</div>
-                        <div class="tag-meta">${CONFIG.baseSizes[tag.size].label}</div>
-                    </td>
-                    <td class="table-actions-cell" data-label="Actions">
-                        <button class="btn btn-icon" onclick="editTag('${tag.id}')" title="Edit" aria-label="Edit tag ${escapeHtml(tag.name)}">✏️</button>
-                        <button class="btn btn-icon" onclick="deleteTag('${tag.id}')" title="Delete" aria-label="Delete tag ${escapeHtml(tag.name)}">🗑️</button>
-                    </td>
-                </tr>
-                `;
-    }).join('');
-
-    dashboard.innerHTML = header + `
-                ${collectionTools}
-                <table class="tags-table">
-                    <thead>
-                        <tr>
-                            <th>Preview</th>
-                            <th>Name</th>
-                            <th>Actions</th>
-                        </tr>
-                    </thead>
-                    <tbody>
-                        ${rows}
-                    </tbody>
-                </table>
-                <nav class="collection-pagination" aria-label="Tag collection pages">
-                    <button type="button" class="btn btn-secondary btn-sm" id="tagPrevPage" onclick="updateTagPage(${_collectionPage - 1})" ${_collectionPage <= 1 ? 'disabled' : ''}>Previous</button>
-                    <span aria-live="polite">Page ${_collectionPage} of ${pageCount}</span>
-                    <button type="button" class="btn btn-secondary btn-sm" id="tagNextPage" onclick="updateTagPage(${_collectionPage + 1})" ${_collectionPage >= pageCount ? 'disabled' : ''}>Next</button>
-                </nav>
-            ` + batchDock;
-    syncBatchExportControls();
-
-    // Generate previews for tags that don't have one yet
+    dashboard.innerHTML = header + tools + results + renderExportDock();
+    syncSelection();
     generateMissingPreviews();
 }
 
@@ -915,9 +923,9 @@ function updateStickyUIOffsets() {
 function renderSizeSelector() {
     const container = document.getElementById('sizeSelector');
     container.innerHTML = `
-                <div class="form-group selector-field">
+                <div class="field">
                     <label for="sizeSelect">Size</label>
-                    <select id="sizeSelect" class="form-select editor-dropdown" onchange="selectSize(this.value)">
+                    <select id="sizeSelect" onchange="selectSize(this.value)">
                         ${Object.entries(CONFIG.baseSizes).map(([key, size]) =>
         `<option value="${key}" ${state.currentSize === key ? 'selected' : ''}>${size.label} (${size.width} × ${size.height} mm)</option>`
     ).join('')}
@@ -926,14 +934,28 @@ function renderSizeSelector() {
             `;
 }
 
+function renderShapeSelector() {
+    document.getElementById('shapeSelector').innerHTML = `
+                <label for="shapeSelect">Shape</label>
+                <select id="shapeSelect" onchange="selectLabelShape(this.value)">
+                    ${renderOptions(Object.fromEntries(Object.entries(CONFIG.labelShapes).map(([key, shape]) => [key, shape.label])), state.labelShape)}
+                </select>`;
+    document.getElementById('shapeHint').textContent = CONFIG.labelShapes[state.labelShape].hint;
+}
+
+/** Labels for one set of bins share a shape, so new ones follow the latest. */
+function defaultLabelShape() {
+    return state.tags[0]?.labelShape || 'classic';
+}
+
 function renderLayoutSelectors() {
     const leftContainer = document.getElementById('leftLayoutSelector');
     const rightContainer = document.getElementById('rightLayoutSelector');
 
     leftContainer.innerHTML = `
-                <div class="form-group selector-field">
+                <div class="field">
                     <label for="leftLayoutSelect">Icons</label>
-                    <select id="leftLayoutSelect" class="form-select editor-dropdown" onchange="selectLeftLayout(this.value)">
+                    <select id="leftLayoutSelect" onchange="selectLeftLayout(this.value)">
                         ${Object.entries(CONFIG.leftLayouts).map(([key, layout]) =>
         `<option value="${key}" ${state.leftLayout === key ? 'selected' : ''}>${layout.label}</option>`
     ).join('')}
@@ -942,9 +964,9 @@ function renderLayoutSelectors() {
             `;
 
     rightContainer.innerHTML = `
-                <div class="form-group selector-field">
+                <div class="field">
                     <label for="rightLayoutSelect">Text</label>
-                    <select id="rightLayoutSelect" class="form-select editor-dropdown" onchange="selectRightLayout(this.value)">
+                    <select id="rightLayoutSelect" onchange="selectRightLayout(this.value)">
                         ${Object.entries(CONFIG.rightLayouts).map(([key, layout]) =>
         `<option value="${key}" ${state.rightLayout === key ? 'selected' : ''}>${layout.label}</option>`
     ).join('')}
@@ -971,21 +993,62 @@ function getTextZoneLabel(index) {
     return rightConfig.textCount === 1 ? 'Text' : `Line ${index + 1}`;
 }
 
+function renderSizeSlider(id, label, value, handler) {
+    return `
+        <div class="field">
+            <label for="${id}">${label} <output id="${id}Value">${value}%</output></label>
+            <input type="range" id="${id}" min="10" max="100" value="${value}" oninput="${handler}(this.value)">
+        </div>`;
+}
+
+/** All settings of the label at once; clicking the preview jumps to a control. */
 function renderZoneEditor() {
     const panel = document.getElementById('zoneInlineEditor');
     if (!panel) return;
-    const sel = state.selectedZone;
+    const iconCount = CONFIG.leftLayouts[state.leftLayout].iconCount;
+    const textCount = CONFIG.rightLayouts[state.rightLayout].textCount;
+    const colors = getPrintColors(state);
 
-    if (!sel) {
-        panel.innerHTML = `<div class="zone-inline-empty">Select an icon or text slot in the preview to edit it.</div>`;
-        return;
-    }
+    const icons = Array.from({ length: iconCount }, (_, index) => {
+        const icon = state.icons[index];
+        const label = getIconZoneLabel(index);
+        return `
+            <div class="slot-row">
+                <button type="button" class="slot-icon" onclick="chooseIcon(${index})" aria-label="Choose ${label}">
+                    ${icon ? `<img src="${buildIconUrl(icon.svg, true)}" alt="">` : '<span aria-hidden="true">+</span>'}
+                </button>
+                <div class="tag-text"><div class="tag-meta">${label}</div><div class="tag-name">${icon ? escapeHtml(getIconDisplayName(icon)) : 'None chosen'}</div></div>
+                <button type="button" class="btn btn-sm" onclick="chooseIcon(${index})">${icon ? 'Change' : 'Choose'}</button>
+                ${icon ? `<button type="button" class="btn-icon" onclick="clearIcon(${index})" title="Remove" aria-label="Remove ${label}">${uiIcon('trash')}</button>` : ''}
+            </div>`;
+    }).join('');
 
-    if (sel.type === 'icon') {
-        renderInlineIconZonePanel(panel, sel.index);
-    } else if (sel.type === 'text') {
-        renderInlineTextZonePanel(panel, sel.index);
-    }
+    const texts = Array.from({ length: textCount }, (_, index) => `
+        <div class="field">
+            <label for="textInput${index}">${getTextZoneLabel(index)}</label>
+            <input type="text" id="textInput${index}" maxlength="500" autocomplete="off" ${index === 0 ? 'data-autofocus' : ''}
+                value="${escapeHtml(state.texts[index])}" oninput="updateText(${index}, this.value)">
+        </div>`).join('');
+
+    const alignment = [['left', 'Left'], ['center', 'Center']].map(([value, label]) =>
+        `<button type="button" aria-pressed="${state.textAlign === value}" onclick="updateTextAlign('${value}')">${label}</button>`).join('');
+
+    panel.innerHTML = `
+        ${textCount ? `<fieldset><legend>Text</legend>${texts}
+            <div class="field-pair">
+                <div class="field"><span class="field-label">Align</span><div class="segmented">${alignment}</div></div>
+                ${renderSizeSlider('textSize', 'Size', state.textSize, 'updateTextSize')}
+            </div></fieldset>` : ''}
+        ${iconCount ? `<fieldset><legend>Icons</legend>${icons}
+            ${renderSizeSlider('iconSize', 'Size', state.iconSize, 'updateIconSize')}</fieldset>` : ''}
+        ${!iconCount && !textCount ? '<p class="hint">Choose an icon or text layout to add content.</p>' : ''}
+        <fieldset><legend>Filament colors</legend>
+            <div class="color-row">
+                <label><input type="color" value="${colors.base}" oninput="updateColor('backgroundColor', this.value)"> Base</label>
+                <label><input type="color" value="${colors.content}" oninput="updateColor('contentColor', this.value)"> Text and icons</label>
+                <button type="button" class="btn btn-sm" onclick="swapColors()">Swap</button>
+                <button type="button" class="btn btn-sm" onclick="resetColors()">Reset</button>
+            </div></fieldset>`;
 }
 
 function openSlotEditorModal() {
@@ -1012,14 +1075,14 @@ function renderIconZonePanel(panel, index) {
     const results = sortIconResultsForGallery(index, getFilteredIconResults(pickerState));
 
     panel.innerHTML = `
-                <div class="zone-editor-header">
-                    <span class="zone-editor-title">Select ${label}</span>
-                    <button class="zone-editor-close" onclick="cancelZoneEdit()" title="Cancel" aria-label="Close icon picker">&times;</button>
+                <div class="modal-header">
+                    <h2>Choose ${label.toLowerCase()}</h2>
+                    <button type="button" class="btn-icon" onclick="cancelZoneEdit()" title="Cancel" aria-label="Close icon picker">&times;</button>
                 </div>
-                <div class="zone-editor-body icon-picker-body">
+                <div class="modal-body stack">
                     <div class="icon-search">
-                        <input type="text"
-                               class="zone-input"
+                        <input type="search"
+
                                placeholder="Search icons..."
                                aria-label="Search icons"
                                value="${escapeHtml(pickerState.query)}"
@@ -1028,155 +1091,8 @@ function renderIconZonePanel(panel, index) {
                     ${renderSelectedIconFilters(index, pickerState)}
                     ${renderCurrentIconPickerPills(index, pickerState)}
                     ${renderIconGallery(index, results)}
-                    <button type="button" class="btn btn-secondary" onclick="cancelZoneEdit()">Cancel</button>
                 </div>
             `;
-}
-
-function renderInlineIconZonePanel(panel, index) {
-    const label = getIconZoneLabel(index);
-    const selectedIcon = state.icons[index];
-
-    panel.innerHTML = `
-                <div class="zone-inline-header">
-                    <span class="zone-inline-title">${label}</span>
-                    <span class="zone-inline-type">Icon</span>
-                </div>
-                <div class="zone-inline-row">
-                    <div class="zone-inline-current">
-                        ${selectedIcon ? `<img class="zone-inline-icon-preview" src="${buildIconUrl(selectedIcon.svg, true)}" alt="${escapeHtml(selectedIcon.name)}">` : '<span class="zone-inline-placeholder">No icon selected</span>'}
-                    </div>
-                    <div class="zone-inline-actions">
-                        <button type="button" class="btn btn-secondary btn-sm" onclick="openIconPicker()">Edit Icon</button>
-                        <button type="button" class="btn btn-secondary btn-sm" onclick="clearIcon(${index})" ${selectedIcon ? '' : 'disabled'}>Clear</button>
-                    </div>
-                </div>
-                <div class="text-size-control">
-                    <label>
-                        <span>Icon Size</span>
-                        <span class="text-size-value" id="iconSizeValue">${state.iconSize}%</span>
-                    </label>
-                    <input type="range" aria-label="Icon size"
-                           min="10"
-                           max="100"
-                           value="${state.iconSize}"
-                           oninput="updateIconSize(this.value)">
-                </div>
-            `;
-}
-
-function renderInlineTextZonePanel(panel, index) {
-    const label = getTextZoneLabel(index);
-
-    panel.innerHTML = `
-                <div class="zone-inline-header">
-                    <span class="zone-inline-title">${label}</span>
-                    <span class="zone-inline-type">Text</span>
-                </div>
-                <div class="zone-item">
-                    <input type="text"
-                           class="zone-input"
-                           id="zoneInlineTextInput"
-                           aria-label="${label}" maxlength="500"
-                           placeholder="Enter text..."
-                           value="${escapeHtml(state.texts[index])}"
-                           oninput="updateText(${index}, this.value)">
-                </div>
-                <div class="zone-item">
-                    <label class="zone-label">Text Align</label>
-                    <div class="text-align-toggle">
-                        <button type="button"
-                                class="text-align-btn ${state.textAlign === 'left' ? 'active' : ''}"
-                                onclick="updateTextAlign('left')"
-                                title="Align left"
-                                aria-label="Align left" aria-pressed="${state.textAlign === 'left'}">
-                            <svg class="text-align-icon" viewBox="0 0 20 14" aria-hidden="true">
-                                <line x1="1.5" y1="2" x2="16.5" y2="2"></line>
-                                <line x1="1.5" y1="7" x2="12.5" y2="7"></line>
-                                <line x1="1.5" y1="12" x2="18.5" y2="12"></line>
-                            </svg>
-                        </button>
-                        <button type="button"
-                                class="text-align-btn ${state.textAlign === 'center' ? 'active' : ''}"
-                                onclick="updateTextAlign('center')"
-                                title="Align center"
-                                aria-label="Align center" aria-pressed="${state.textAlign === 'center'}">
-                            <svg class="text-align-icon" viewBox="0 0 20 14" aria-hidden="true">
-                                <line x1="2.5" y1="2" x2="17.5" y2="2"></line>
-                                <line x1="4.5" y1="7" x2="15.5" y2="7"></line>
-                                <line x1="1.5" y1="12" x2="18.5" y2="12"></line>
-                            </svg>
-                        </button>
-                    </div>
-                </div>
-                <div class="text-size-control">
-                    <label>
-                        <span>Text Size</span>
-                        <span class="text-size-value" id="textSizeValue">${state.textSize}%</span>
-                    </label>
-                    <input type="range" aria-label="Text size"
-                           min="10"
-                           max="100"
-                           value="${state.textSize}"
-                           oninput="updateTextSize(this.value)">
-                </div>
-            `;
-
-    requestAnimationFrame(() => {
-        const input = document.getElementById('zoneInlineTextInput');
-        if (input) input.focus();
-    });
-}
-
-function renderTreeview(zoneIndex) {
-    const selectedIcon = state.icons[zoneIndex];
-
-    // Check if there are any icons
-    if (Object.keys(ICONS_DATA).length === 0) {
-        return `<div class="zone-empty" style="padding: 1rem; text-align: center; color: var(--text-secondary);">
-                    No icons found.<br>
-                    <small>Add PNG filenames to ICONS_FILES array</small>
-                </div>`;
-    }
-
-    // Count total icons in a category
-    function countCategoryIcons(categoryData) {
-        return Object.values(categoryData).reduce((sum, items) => sum + items.length, 0);
-    }
-
-    return Object.entries(ICONS_DATA).map(([category, subcategories]) => `
-                <div class="treeview-folder treeview-category" data-category="${category}">
-                    <div class="treeview-header" onclick="toggleFolder(this.parentElement)">
-                        <span class="treeview-arrow">▶</span>
-                        <span>${category}</span>
-                        <span style="color: var(--text-secondary); font-size: 0.7rem; margin-left: auto;">${countCategoryIcons(subcategories)}</span>
-                    </div>
-                    <div class="treeview-subcategories">
-                        ${Object.entries(subcategories).map(([subcategory, icons]) => `
-                            <div class="treeview-folder treeview-subcategory" data-subcategory="${subcategory}">
-                                <div class="treeview-header treeview-header-sub" onclick="toggleFolder(this.parentElement); event.stopPropagation();">
-                                    <span class="treeview-arrow">▶</span>
-                                    <span>${subcategory}</span>
-                                    <span style="color: var(--text-secondary); font-size: 0.65rem; margin-left: auto;">${icons.length}</span>
-                                </div>
-                                <div class="treeview-content">
-                                    ${icons.map(icon => `
-                                        <div class="treeview-item ${selectedIcon && selectedIcon.filename === icon.filename ? 'selected' : ''}"
-                                             data-name="${icon.name}"
-                                             data-filename="${icon.filename}"
-                                             onclick="selectIcon(${zoneIndex}, '${icon.name}', '${icon.svg}', '${icon.filename}'); event.stopPropagation();">
-                                            <div class="treeview-icon-preview">
-                                                <img src="${buildIconUrl(icon.svg, true)}" alt="${icon.displayName}" onerror="this.style.display='none'; this.parentElement.innerHTML='<span style=\\'font-size:8px;color:#666;\\'>${icon.displayName}</span>'">
-                                            </div>
-                                            <span class="treeview-icon-name">${icon.displayName}</span>
-                                        </div>
-                                    `).join('')}
-                                </div>
-                            </div>
-                        `).join('')}
-                    </div>
-                </div>
-            `).join('');
 }
 
 function renderIconFilterPill(label, count, isActive, onClick, extraClass = '') {
@@ -1307,14 +1223,14 @@ function renderCurrentIconPickerPills(zoneIndex, pickerState) {
 
 function renderIconGallery(zoneIndex, icons) {
     if (ICONS_CATALOG.length === 0) {
-        return `<div class="zone-empty">
+        return `<div class="empty-state">
                     No icons found.<br>
                     <small>Add SVG files to Icons_SVG.</small>
                 </div>`;
     }
 
     if (!icons.length) {
-        return `<div class="zone-empty">
+        return `<div class="empty-state">
                     No icons match the current filters.<br>
                     <small>Clear a pill or search term to widen the gallery.</small>
                 </div>`;
@@ -1342,6 +1258,7 @@ function renderIconGallery(zoneIndex, icons) {
 function buildTagData() {
     return {
         size: state.currentSize,
+        labelShape: state.labelShape,
         leftLayout: state.leftLayout,
         rightLayout: state.rightLayout,
         icons: [...state.icons],
@@ -1429,16 +1346,16 @@ async function renderCanvas() {
     const canvas = document.getElementById('canvas');
     const canvasWrapper = document.getElementById('canvasWrapper');
 
-    // Update aspect ratio and max-width
-    canvas.style.aspectRatio = getAspectRatio(state.currentSize);
     const size = CONFIG.baseSizes[state.currentSize];
-    canvasWrapper.style.maxWidth = `${size.width * 10}px`;
+    canvasWrapper.dataset.shape = state.labelShape;
+    canvasWrapper.style.setProperty('--w', size.width);
+    canvasWrapper.style.setProperty('--base', getPrintColors(state).base);
 
     // Generate SVG (same pipeline as table preview and export)
     const tagData = buildTagData();
-    const svgString = await generateSVGString(tagData);
+    const svgString = await generateSVGString(withPrintColors(tagData));
     if (seq !== _renderSeq) return; // newer render in progress, discard
-    const dataUrl = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svgString);
+    const dataUrl = svgToDataUrl(svgString);
 
     // Build overlay zones
     const sel = state.selectedZone;
@@ -1516,15 +1433,32 @@ function selectZone(type, index) {
     clearZoneEditSession();
     state.selectedZone = { type, index };
     renderCanvas();
-    renderZoneEditor();
+    if (type === 'icon') openIconPicker();
+    else document.getElementById(`textInput${index}`)?.focus();
 }
 
-function deselectZone() {
-    clearZoneEditSession();
-    closeSlotEditorModal();
-    state.selectedZone = null;
+function chooseIcon(index) {
+    selectZone('icon', index);
+}
+
+function updateColor(key, value) {
+    state[key] = value;
     renderCanvas();
+}
+
+function resetColors() {
+    state.contentColor = undefined;
+    state.backgroundColor = undefined;
     renderZoneEditor();
+    renderCanvas();
+}
+
+function swapColors() {
+    const { base, content } = getPrintColors(state);
+    state.backgroundColor = content;
+    state.contentColor = base;
+    renderZoneEditor();
+    renderCanvas();
 }
 
 function cancelZoneEdit() {
@@ -1555,6 +1489,7 @@ function openEditor(tagId = null) {
         const tag = state.tags.find(t => t.id === tagId);
         if (tag) {
             state.currentSize = tag.size;
+            state.labelShape = tag.labelShape || 'classic';
             state.leftLayout = tag.leftLayout;
             state.rightLayout = tag.rightLayout;
             state.icons = [...tag.icons];
@@ -1564,11 +1499,12 @@ function openEditor(tagId = null) {
             state.textSize = tag.textSize != null ? tag.textSize : 100;
             state.contentColor = tag.contentColor;
             state.backgroundColor = tag.backgroundColor;
-            document.getElementById('modalTitle').textContent = 'Edit Tag';
+            document.getElementById('modalTitle').textContent = 'Edit label';
         }
     } else {
         // New tag defaults
         state.currentSize = '1u';
+        state.labelShape = defaultLabelShape();
         state.leftLayout = '1';
         state.rightLayout = '1';
         state.icons = [null, null];
@@ -1578,7 +1514,7 @@ function openEditor(tagId = null) {
         state.textSize = 100;
         state.contentColor = undefined;
         state.backgroundColor = undefined;
-        document.getElementById('modalTitle').textContent = 'Create New Tag';
+        document.getElementById('modalTitle').textContent = 'New label';
         const exportFormatSelect = document.getElementById('exportFormatSelect');
         if (exportFormatSelect) exportFormatSelect.value = '3mf';
         const exportStyleSelect = document.getElementById('exportStyleSelect');
@@ -1586,9 +1522,11 @@ function openEditor(tagId = null) {
     }
 
     renderSizeSelector();
+    renderShapeSelector();
     renderLayoutSelectors();
     renderZoneEditor();
     renderCanvas();
+    syncExportOptions();
 
     _editorBaseline = JSON.stringify(buildTagData());
     showModal('editorModal');
@@ -1600,7 +1538,7 @@ function closeEditor(force = false) {
         showNotice('Your download is being prepared. Keep the editor open until it finishes.');
         return;
     }
-    if (!force && hasUnsavedChanges() && !confirm('Discard unsaved changes to this tag?')) return;
+    if (!force && hasUnsavedChanges() && !confirm('Discard unsaved changes to this label?')) return;
     closeSlotEditorModal();
     hideModal('editorModal');
     state.selectedZone = null;
@@ -1615,6 +1553,13 @@ function selectSize(sizeKey) {
     if (!CONFIG.baseSizes[sizeKey]) return;
     state.currentSize = sizeKey;
     renderSizeSelector();
+    renderCanvas();
+}
+
+function selectLabelShape(shapeKey) {
+    if (!CONFIG.labelShapes[shapeKey]) return;
+    state.labelShape = shapeKey;
+    renderShapeSelector();
     renderCanvas();
 }
 
@@ -1705,7 +1650,7 @@ function rerenderIconPicker(zoneIndex, { focusSearch = false, cursorPosition = n
     if (!focusSearch) return;
 
     requestAnimationFrame(() => {
-        const searchInput = panel.querySelector('.icon-search .zone-input');
+        const searchInput = panel.querySelector('.icon-search input');
         if (!searchInput) return;
         searchInput.focus();
         const position = typeof cursorPosition === 'number' ? cursorPosition : searchInput.value.length;
@@ -1807,7 +1752,7 @@ async function saveTag(closeAfterSave = true) {
     const name = generateTagName();
 
     if (name === 'Untitled') {
-        showNotice('Add an icon or text before saving a tag.', 'error');
+        showNotice('Add an icon or text before saving.', 'error');
         return false;
     }
 
@@ -1815,6 +1760,7 @@ async function saveTag(closeAfterSave = true) {
         id: state.editingId || generateId(),
         name: name,
         size: state.currentSize,
+        labelShape: state.labelShape,
         leftLayout: state.leftLayout,
         rightLayout: state.rightLayout,
         icons: [...state.icons],
@@ -1835,8 +1781,8 @@ async function saveTag(closeAfterSave = true) {
     const nextTags = [...state.tags];
     // Generate SVG preview image
     try {
-        const svgString = await generateSVGString(tagData);
-        tagData.preview = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svgString);
+        const svgString = await generateSVGString(withPrintColors(tagData));
+        tagData.preview = svgToDataUrl(svgString);
         tagData.previewVersion = PREVIEW_SCHEMA_VERSION;
     } catch (e) {
         console.error('Failed to generate preview:', e);
@@ -1867,11 +1813,12 @@ async function saveTag(closeAfterSave = true) {
     _saveBusy = false;
     document.querySelectorAll('.modal-primary-actions button').forEach(button => { button.disabled = false; });
     if (!persisted) return false;
+    _collectionRevision++;
     state.tags = nextTags;
     state.editingId = tagData.id;
     _editorBaseline = savedSnapshot;
     renderDashboard();
-    showNotice('Tag saved on this device.', 'success');
+    showNotice('Label saved on this device.', 'success');
     if (closeAfterSave && !hasUnsavedChanges()) {
         closeEditor(true);
     }
@@ -1884,11 +1831,11 @@ async function saveAndNew() {
 
     // Stay in the form and keep the current content as a template for the next tag
     state.editingId = null;
-    document.getElementById('modalTitle').textContent = 'Create New Tag';
+    document.getElementById('modalTitle').textContent = 'New label';
 }
 
 function sanitizeFileName(name) {
-    return (name || 'tag').replace(/[^a-zA-Z0-9]/g, '_');
+    return (name || 'label').replace(/[^a-zA-Z0-9]+/g, '_').slice(0, 80) || 'label';
 }
 
 function triggerBlobDownload(blob, fileName) {
@@ -1924,10 +1871,9 @@ function getSelectedExportFormat() {
     return '3mf';
 }
 
-function getSelectedSTEPGeometryMode() {
-    const select = document.getElementById('exportGeometrySelect');
-    const value = select ? String(select.value || '').toLowerCase() : 'compat';
-    return value === 'vector' ? 'vector' : 'compat';
+function syncExportOptions() {
+    const field = document.getElementById('exportStyleField');
+    if (field) field.hidden = getSelectedExportFormat() === 'svg';
 }
 
 async function downloadCurrentExport() {
@@ -1940,13 +1886,7 @@ async function downloadCurrentExport() {
         const upperFormat = format.toUpperCase();
         setSingleExportBusyState(true, `Preparing ${upperFormat} download... this can take a little while.`);
 
-        if (format === 'svg') {
-            await downloadTagSVG(tagData);
-        } else if (format === '3mf') {
-            await downloadTag3MF(tagData, styleVal);
-        } else {
-            await downloadTagSTEP(tagData, styleVal);
-        }
+        await downloadTag(tagData, format, styleVal);
 
         setSingleExportStatus(`${upperFormat} download started.`, 'success');
     } catch (err) {
@@ -1993,89 +1933,22 @@ async function svgToImageData(svgString, widthMM, heightMM, pxPerMM) {
     });
 }
 
-function rasterRunsToRects(imageData) {
-    const { width, height, data } = imageData;
-    const active = new Map();
-    const rects = [];
-
-    function finalizeInactive(nextKeys) {
-        for (const [key, r] of active.entries()) {
-            if (!nextKeys.has(key)) {
-                rects.push(r);
-                active.delete(key);
-            }
-        }
-    }
-
-    for (let y = 0; y < height; y++) {
-        const runs = [];
-        let x = 0;
-        while (x < width) {
-            const idx = (y * width + x) * 4;
-            const solid = (data[idx] < 140 && data[idx + 3] > 140);
-            if (!solid) {
-                x++;
-                continue;
-            }
-            const x0 = x;
-            x++;
-            while (x < width) {
-                const i2 = (y * width + x) * 4;
-                const s2 = (data[i2] < 140 && data[i2 + 3] > 140);
-                if (!s2) break;
-                x++;
-            }
-            runs.push([x0, x - 1]);
-        }
-
-        const nextKeys = new Set();
-        for (const [x0, x1] of runs) {
-            const key = `${x0}:${x1}`;
-            nextKeys.add(key);
-            const existing = active.get(key);
-            if (existing) {
-                existing.h += 1;
-            } else {
-                active.set(key, { x: x0, y, w: x1 - x0 + 1, h: 1 });
-            }
-        }
-        finalizeInactive(nextKeys);
-    }
-
-    for (const r of active.values()) rects.push(r);
-    return rects;
-}
-
-async function generateContourSVGString(tagData) {
+/** Label artwork as font-free vector outlines. Geometry exports use black on
+ *  white; pass colours to get a finished drawing including the background. */
+async function generateContourSVGString(tagData, { contentColor = 'black', backgroundColor = null } = {}) {
     const contentSvgString = await generateSVGString(tagData, true);
-    const size = CONFIG.baseSizes[tagData.size];
-    const widthMM = size.width;
-    const heightMM = size.height;
-    // Higher raster density improves icon/text edge quality for STEP export.
-    // Keep bounded to avoid pathological payloads.
+    const { width, height } = CONFIG.baseSizes[tagData.size];
     const pxPerMM = 28;
 
-    const imageData = await svgToImageData(contentSvgString, widthMM, heightMM, pxPerMM);
-    const rects = rasterRunsToRects(imageData);
-    if (rects.length === 0) {
-        throw new Error('No visible content to export');
-    }
-    if (rects.length > 18000) {
-        throw new Error(`Contour too complex (${rects.length} regions). Reduce icon/text complexity.`);
-    }
+    const imageData = await svgToImageData(contentSvgString, width, height, pxPerMM);
+    const shapes = traceShapes(imageData, pxPerMM);
+    if (!shapes.length) throw new Error('This label is empty. Add an icon or text first.');
 
-    let svgContent = "";
-    for (const r of rects) {
-        const x0 = (r.x / pxPerMM).toFixed(3);
-        const y0 = (r.y / pxPerMM).toFixed(3);
-        const x1 = ((r.x + r.w) / pxPerMM).toFixed(3);
-        const y1 = ((r.y + r.h) / pxPerMM).toFixed(3);
-        svgContent += `<path fill="black" d="M ${x0} ${y0} L ${x1} ${y0} L ${x1} ${y1} L ${x0} ${y1} Z" />\n`;
-    }
-
-    return `<svg xmlns="http://www.w3.org/2000/svg" width="${widthMM}mm" height="${heightMM}mm" viewBox="0 0 ${widthMM} ${heightMM}">
-                ${svgContent}
-            </svg>`;
+    const paths = shapes
+        .map(shape => `<path fill="${escapeXml(contentColor)}" fill-rule="evenodd" d="${shapeToPathData(shape)}"/>`)
+        .join('\n');
+    const background = backgroundColor ? `<rect width="${width}" height="${height}" fill="${escapeXml(backgroundColor)}"/>\n` : '';
+    return `<svg xmlns="http://www.w3.org/2000/svg" width="${width}mm" height="${height}mm" viewBox="0 0 ${width} ${height}">\n${background}${paths}\n</svg>`;
 }
 
 const EXPORT_RETRY_STATUSES = new Set([429, 503]);
@@ -2117,10 +1990,13 @@ function waitForExportRetry(delayMs, signal) {
 async function readExportResponseError(response) {
     let message = '';
     try { message = await response.text(); } catch (error) { /* use the HTTP status below */ }
+    try {
+        const { detail } = JSON.parse(message);
+        message = typeof detail === 'string' ? detail : 'The server rejected this label.';
+    } catch (error) { /* not JSON: show the text itself */ }
     const error = new Error(message || `HTTP ${response.status}`);
     error.name = 'ExportHttpError';
     error.status = response.status;
-    error.noGeometryFallback = EXPORT_RETRY_STATUSES.has(response.status);
     return error;
 }
 
@@ -2172,128 +2048,48 @@ async function fetchExportWithRetry(url, options = {}, {
     }
 }
 
-async function requestSTEPBlob(svgString, size, styleVal) {
+/** Build one CAD file. Outlines always come from the rendered label, so what
+ *  is previewed is what gets built; there is no reduced-geometry fallback. */
+async function getTagCadBlob(tagData, format, styleVal = 'flush') {
+    const size = CONFIG.baseSizes[tagData.size];
+    if (!size) throw new Error(`Invalid label size: ${tagData.size}`);
+    const colors = getPrintColors(tagData);
+    const svgString = await generateContourSVGString(tagData);
     const formData = new FormData();
-    const svgBlob = new Blob([svgString], { type: 'image/svg+xml' });
-    formData.append('svg_file', svgBlob, 'label.svg');
+    formData.append('svg_file', new Blob([svgString], { type: 'image/svg+xml' }), 'label.svg');
     formData.append('width', size.width);
     formData.append('height', size.height);
     formData.append('style', styleVal);
-
-    return await fetchExportWithRetry('/api/export_step', {
+    formData.append('base_color', colors.base);
+    formData.append('content_color', colors.content);
+    formData.append('label_shape', tagData.labelShape || 'classic');
+    const blob = await fetchExportWithRetry(`/api/export_${format}`, {
         method: 'POST',
         body: formData
     }, { consume: response => response.blob() });
-}
-
-async function request3MFBlob(svgString, size, styleVal) {
-    const formData = new FormData();
-    const svgBlob = new Blob([svgString], { type: 'image/svg+xml' });
-    formData.append('svg_file', svgBlob, 'label.svg');
-    formData.append('width', size.width);
-    formData.append('height', size.height);
-    formData.append('style', styleVal);
-
-    return await fetchExportWithRetry('/api/export_3mf', {
-        method: 'POST',
-        body: formData
-    }, { consume: response => response.blob() });
-}
-
-async function buildSTEPBlobWithFallback(tagData, size, styleVal, preferredMode) {
-    const attempts = preferredMode === 'vector'
-        ? ['vector', 'compat']
-        : ['compat', 'vector'];
-    const errors = [];
-
-    for (const mode of attempts) {
-        try {
-            if (mode === 'vector') {
-                const vectorSvg = await generateSVGString(tagData, true);
-                return await requestSTEPBlob(vectorSvg, size, styleVal);
-            }
-            const compatSvg = await generateContourSVGString(tagData);
-            return await requestSTEPBlob(compatSvg, size, styleVal);
-        } catch (err) {
-            if (err?.name === 'AbortError' || err?.noGeometryFallback) throw err;
-            errors.push(`${mode}: ${err && err.message ? err.message : String(err)}`);
-        }
-    }
-
-    throw new Error(`All STEP geometry modes failed. ${errors.join(' | ')}`);
-}
-
-async function build3MFBlobWithFallback(tagData, size, styleVal, preferredMode) {
-    const attempts = preferredMode === 'vector'
-        ? ['vector', 'compat']
-        : ['compat', 'vector'];
-    const errors = [];
-
-    for (const mode of attempts) {
-        try {
-            if (mode === 'vector') {
-                const vectorSvg = await generateSVGString(tagData, true);
-                return await request3MFBlob(vectorSvg, size, styleVal);
-            }
-            const compatSvg = await generateContourSVGString(tagData);
-            return await request3MFBlob(compatSvg, size, styleVal);
-        } catch (err) {
-            if (err?.name === 'AbortError' || err?.noGeometryFallback) throw err;
-            errors.push(`${mode}: ${err && err.message ? err.message : String(err)}`);
-        }
-    }
-
-    throw new Error(`All 3MF geometry modes failed. ${errors.join(' | ')}`);
-}
-
-async function getTagSTEPBlob(tagData, styleVal = 'flush') {
-    const size = CONFIG.baseSizes[tagData.size];
-    if (!size) throw new Error(`Invalid tag size: ${tagData.size}`);
-    const geometryMode = getSelectedSTEPGeometryMode();
-    const blob = await buildSTEPBlobWithFallback(tagData, size, styleVal, geometryMode);
-    if (!blob || blob.size === 0) throw new Error('Server returned an empty STEP file');
+    if (!blob || blob.size === 0) throw new Error(`Server returned an empty ${format.toUpperCase()} file`);
     return blob;
 }
 
-async function getTag3MFBlob(tagData, styleVal = 'flush') {
-    const size = CONFIG.baseSizes[tagData.size];
-    if (!size) throw new Error(`Invalid tag size: ${tagData.size}`);
-    const geometryMode = getSelectedSTEPGeometryMode();
-    const blob = await build3MFBlobWithFallback(tagData, size, styleVal, geometryMode);
-    if (!blob || blob.size === 0) throw new Error('Server returned an empty 3MF file');
-    return blob;
-}
-
-async function downloadTagSTEP(tagData, styleVal = 'flush') {
-    const blob = await getTagSTEPBlob(tagData, styleVal);
-    const tagName = sanitizeFileName(tagData.name || 'tag');
-    triggerBlobDownload(blob, `${tagName}.step`);
-}
-
-async function downloadTag3MF(tagData, styleVal = 'flush') {
-    const blob = await getTag3MFBlob(tagData, styleVal);
-    const tagName = sanitizeFileName(tagData.name || 'tag');
-    triggerBlobDownload(blob, `${tagName}.3mf`);
+async function downloadTag(tagData, format, styleVal = 'flush') {
+    const blob = await getTagBlobForFormat(tagData, format, styleVal);
+    triggerBlobDownload(blob, `${sanitizeFileName(tagData.name)}.${format}`);
 }
 
 async function getTagBlobForFormat(tagData, format, styleVal = 'flush') {
     if (format === 'svg') return await exportTagSVG(tagData);
-    if (format === '3mf') return await getTag3MFBlob(tagData, styleVal);
-    return await getTagSTEPBlob(tagData, styleVal);
+    return await getTagCadBlob(tagData, format, styleVal);
 }
 
 function getBatchConcurrency(format) {
-    const hw = Number((typeof navigator !== 'undefined' && navigator.hardwareConcurrency) ? navigator.hardwareConcurrency : 4);
-    if (format === 'svg') {
-        return Math.max(2, Math.min(8, hw));
-    }
-    return Math.max(2, Math.min(3, Math.floor(hw / 2) || 2));
+    const cores = Number(globalThis.navigator?.hardwareConcurrency) || 4;
+    // CAD jobs are serialized by the server; SVGs are rendered in the browser.
+    return format === 'svg' ? Math.max(2, Math.min(8, cores)) : 2;
 }
 
 function buildBatchFileName(tag, index, format) {
-    const ext = format === '3mf' ? '3mf' : format;
     const safeName = sanitizeFileName(tag.name || `tag_${index + 1}`);
-    return `${index + 1}_${safeName}.${ext}`;
+    return `${index + 1}_${safeName}.${format}`;
 }
 
 function cloneBatchTag(tag) {
@@ -2348,88 +2144,90 @@ async function runParallelBatchExport(tags, format, styleVal) {
 }
 
 async function exportAllTags() {
-    if (_batchExportBusy) return;
-    if (state.tags.length === 0) {
-        alert('No tags to export.');
+    if (_batchExportBusy) {
+        _batchAbort?.abort();
         return;
     }
-
-    const format = getSelectedBatchExportFormat();
-    const styleVal = 'flush';
-
+    const tags = getExportTags();
+    if (!tags.length) return;
+    const { output, style, bed } = _batchOptions;
+    _batchAbort = new AbortController();
+    setBatchExportStatus('Preparing labels…', 'info', true);
     try {
-        if (typeof JSZip === 'undefined') {
-            throw new Error('JSZip is not loaded. Please ensure the JSZip library is included in index.html.');
+        const files = await exportCollectionFiles(tags, {
+            output, style, bed: PRINT_BEDS[bed], signal: _batchAbort.signal,
+            onProgress: message => setBatchExportStatus(message, 'info', true)
+        });
+        if (_batchAbort.signal.aborted) throw createExportAbortError();
+        if (files.length === 1) {
+            triggerBlobDownload(files[0].blob, files[0].filename);
+        } else {
+            setBatchExportStatus('Creating ZIP archive…', 'info', true);
+            const zip = new JSZip();
+            files.forEach(file => zip.file(file.filename, file.blob));
+            const compression = output === 'step' || output === 'svg' ? 'DEFLATE' : 'STORE';
+            triggerBlobDownload(await zip.generateAsync({ type: 'blob', compression }), `infinitygrid_${output}_labels.zip`);
         }
-
-        setBatchExportStatus(`Preparing batch ${format.toUpperCase()} export...`, 'info', true);
-        const results = await runParallelBatchExport(state.tags, format, styleVal);
-
-        setBatchExportStatus('Creating ZIP archive...', 'info', true);
-        const zip = new JSZip();
-        for (const result of results) {
-            zip.file(result.filename, result.blob);
+        setBatchExportStatus(`Exported ${tags.length} label${tags.length === 1 ? '' : 's'}.`, 'success', false);
+    } catch (error) {
+        if (_batchAbort.signal.aborted) {
+            setBatchExportStatus('Export cancelled.', 'info', false);
+        } else {
+            console.error('Batch export failed:', error);
+            const reason = error?.name === 'AbortError' ? 'it timed out after 90 seconds. Try fewer labels.' : error?.message || 'unknown error';
+            setBatchExportStatus(`Export failed: ${reason}`, 'error', false);
         }
-
-        const zipBlob = await zip.generateAsync({ type: 'blob' });
-        triggerBlobDownload(zipBlob, `infinitygrid_${format}_labels.zip`);
-        setBatchExportStatus(`Batch export ready: ${results.length} files (${format.toUpperCase()}).`, 'success', false);
-        setTimeout(() => {
-            if (!_batchExportBusy) setBatchExportStatus('', 'info', false);
-        }, 3000);
-    } catch (err) {
-        console.error('Batch export failed:', err);
-        const msg = err && err.name === 'AbortError'
-            ? `Batch ${format.toUpperCase()} export timed out after 90 seconds.`
-            : `Batch export failed: ${err && err.message ? err.message : 'Unknown error'}`;
-        setBatchExportStatus(msg, 'error', false);
-        alert(msg);
-    } finally {
-        if (_batchExportBusy) setBatchExportStatus(_batchExportStatus.message, _batchExportStatus.tone, false);
-        syncBatchExportControls();
     }
 }
 
-function startTagPreviewPress(event, tagId) {
-    if (event && event.pointerType === 'mouse' && event.button !== 0) return;
-    cancelTagPreviewPress();
-    _tagPreviewPressTriggered = false;
-    _tagPreviewPressTagId = tagId;
-    _tagPreviewPressTimer = setTimeout(() => {
-        _tagPreviewPressTriggered = true;
-        deleteTag(tagId);
-    }, TAG_LONG_PRESS_MS);
+function toggleTagSelection(tagId, selected) {
+    if (selected) _selectedIds.add(tagId);
+    else _selectedIds.delete(tagId);
+    syncSelection();
 }
 
-function endTagPreviewPress() {
-    if (_tagPreviewPressTimer) {
-        clearTimeout(_tagPreviewPressTimer);
-        _tagPreviewPressTimer = null;
+function toggleSelectShown(selected) {
+    // "Select all" follows the search across every page, not just this page.
+    for (const tag of getFilteredTags()) {
+        if (selected) _selectedIds.add(tag.id);
+        else _selectedIds.delete(tag.id);
     }
+    syncSelection();
 }
 
-function cancelTagPreviewPress() {
-    if (_tagPreviewPressTimer) {
-        clearTimeout(_tagPreviewPressTimer);
-        _tagPreviewPressTimer = null;
+function clearSelection() {
+    _selectedIds.clear();
+    syncSelection();
+}
+
+function syncSelection() {
+    document.querySelectorAll('.tag-select').forEach(box => {
+        box.checked = _selectedIds.has(box.value);
+        box.closest('.tag-card')?.classList.toggle('is-selected', box.checked);
+    });
+    const filtered = getFilteredTags();
+    const chosen = filtered.filter(tag => _selectedIds.has(tag.id)).length;
+    const all = document.getElementById('selectShown');
+    if (all) {
+        all.checked = chosen > 0 && chosen === filtered.length;
+        all.indeterminate = chosen > 0 && chosen < filtered.length;
     }
+    const actions = document.getElementById('selectionActions');
+    if (actions) actions.hidden = !_selectedIds.size;
+    const count = document.getElementById('selectionCount');
+    if (count) count.textContent = `${_selectedIds.size} selected`;
+    syncBatchExportControls();
 }
 
-function handleTagPreviewClick(event, tagId) {
-    if (_tagPreviewPressTriggered && _tagPreviewPressTagId === tagId) {
-        event.preventDefault();
-        event.stopPropagation();
-        _tagPreviewPressTriggered = false;
-        _tagPreviewPressTagId = null;
-        return;
+function duplicateTag(tagId) {
+    const index = state.tags.findIndex(tag => tag.id === tagId);
+    if (index < 0) return;
+    const { updatedAt, ...original } = cloneBatchTag(state.tags[index]);
+    const previous = state.tags;
+    const copy = { ...original, id: generateId(), createdAt: Date.now() };
+    if (commitTags([...previous.slice(0, index + 1), copy, ...previous.slice(index + 1)])) {
+        offerUndo('Label duplicated.', previous);
     }
-    editTag(tagId);
-}
-
-function handleTagPreviewContext(event, tagId) {
-    event.preventDefault();
-    cancelTagPreviewPress();
-    deleteTag(tagId);
 }
 
 function editTag(tagId) {
@@ -2437,13 +2235,19 @@ function editTag(tagId) {
 }
 
 function deleteTag(tagId) {
-    if (confirm('Are you sure you want to delete this tag?')) {
-        const nextTags = state.tags.filter(t => t.id !== tagId);
-        if (!saveToStorage(nextTags)) return;
-        _collectionRevision++;
-        state.tags = nextTags;
-        renderDashboard();
-    }
+    removeTags(new Set([tagId]));
+}
+
+function deleteSelectedTags() {
+    removeTags(new Set(_selectedIds));
+}
+
+function removeTags(ids) {
+    const previous = state.tags;
+    const remaining = previous.filter(tag => !ids.has(tag.id));
+    const removed = previous.length - remaining.length;
+    if (!removed) return;
+    if (commitTags(remaining)) offerUndo(removed === 1 ? 'Label deleted.' : `${removed} labels deleted.`, previous);
 }
 
 function clearAllTags() {
@@ -2453,7 +2257,7 @@ function clearAllTags() {
         const message = document.getElementById('clearConfirmMessage');
         if (message) message.textContent = _unreadStorageData !== null && state.tags.length === 0
             ? 'The saved collection is unreadable. Confirming permanently deletes that raw local backup and resets the collection. Export JSON first if you may need to recover it.'
-            : `This permanently deletes all ${state.tags.length} tags from this device, including tags outside the current search or page. JSON export is the recovery path after deletion.`;
+            : `This permanently deletes all ${state.tags.length} labels from this device, including those outside the current search or page. Only a backup can bring them back.`;
         showModal('clearConfirmModal');
         return;
     }
@@ -2479,10 +2283,11 @@ function executeClearAllTags() {
     if (!saveToStorage([], { allowUnreadRecoveryReset: true })) return false;
     _unreadStorageData = null;
     state.tags = [];
+    _selectedIds.clear();
     _collectionFilter = '';
     _collectionPage = 1;
     renderDashboard();
-    showNotice('All tags were permanently removed from this device.', 'success');
+    showNotice('All labels were removed from this device.', 'success');
     return true;
 }
 
@@ -2658,23 +2463,17 @@ async function generateSVGString(tagData, forceBlack = false) {
 }
 
 async function exportTagSVG(tagData) {
-    const svg = await generateSVGString(tagData);
+    // Outlines instead of <text>: laser, plotter and CAD tools ignore embedded fonts.
+    const svg = await generateContourSVGString(tagData, {
+        contentColor: tagData.contentColor || 'black',
+        backgroundColor: tagData.backgroundColor || 'white'
+    });
     return new Blob([svg], { type: 'image/svg+xml' });
-}
-
-async function downloadTagSVG(tagData) {
-    const blob = await exportTagSVG(tagData);
-    const tagName = sanitizeFileName(tagData.name || 'tag');
-    triggerBlobDownload(blob, `${tagName}.svg`);
-}
-
-async function exportSVG() {
-    await downloadTagSVG(buildCurrentTagForExport());
 }
 
 let _iconIdCounter = 0;
 
-async function createIconSVGElement(svgPath, x, y, w, h) {
+async function createIconSVGElement(svgPath, x, y, w, h, color = 'black') {
     // Try to fetch and embed the SVG content
     try {
         const svgText = await getIconSource(svgPath);
@@ -2694,7 +2493,11 @@ async function createIconSVGElement(svgPath, x, y, w, h) {
 
                 // Use nested <svg> — the browser handles viewBox mapping natively,
                 // including masks, clips, defs, and non-zero viewBox origins.
-                return `<svg x="${x}" y="${y}" width="${w}" height="${h}" viewBox="${viewBox}" overflow="hidden">${innerContent}</svg>\n`;
+                const icon = `<svg x="${x}" y="${y}" width="${w}" height="${h}" viewBox="${viewBox}" overflow="hidden">${innerContent}</svg>\n`;
+                if (color === 'black') return icon;
+                // Icons are drawn black on white or transparent. Turn darkness
+                // into opacity and fill it, so white cut-outs show the base.
+                return `<filter id="${uid}_tint" x="0" y="0" width="100%" height="100%" color-interpolation-filters="sRGB"><feColorMatrix values="0 0 0 0 0  0 0 0 0 0  0 0 0 0 0  -0.2126 -0.7152 -0.0722 1 0" result="ink"/><feFlood flood-color="${escapeXml(color)}"/><feComposite operator="in" in2="ink"/></filter><g filter="url(#${uid}_tint)">${icon}</g>\n`;
             }
     } catch (e) {
         console.error('Error loading SVG:', e);
@@ -2851,13 +2654,13 @@ function closeJSONExportModal() {
 
 function downloadExportedJSON() {
     if (!_jsonExportText) return;
-    downloadJSONText(_jsonExportText, _jsonExportFilename || `infinitygrid_tags_${new Date().toISOString().slice(0, 10)}.json`);
+    downloadJSONText(_jsonExportText, _jsonExportFilename || `infinitygrid_labels_${new Date().toISOString().slice(0, 10)}.json`);
 }
 
 async function shareExportedJSON() {
     if (!_jsonExportText || typeof navigator.share !== 'function') return;
 
-    const fileName = _jsonExportFilename || `infinitygrid_tags_${new Date().toISOString().slice(0, 10)}.json`;
+    const fileName = _jsonExportFilename || `infinitygrid_labels_${new Date().toISOString().slice(0, 10)}.json`;
     const blob = new Blob([_jsonExportText], { type: 'application/json' });
     const file = new File([blob], fileName, { type: 'application/json' });
     const canShareFile = typeof navigator.canShare === 'function' && navigator.canShare({ files: [file] });
@@ -2878,7 +2681,7 @@ async function shareExportedJSON() {
     } catch (e) {
         if (e && e.name !== 'AbortError') {
             console.error('JSON share failed:', e);
-            alert('Share failed. Try Copy instead.');
+            showNotice('Sharing failed. Try Copy instead.', 'error');
         }
     }
 }
@@ -2907,9 +2710,9 @@ async function copyExportedJSON() {
     }
 
     if (copied) {
-        alert('JSON copied. Paste it into a file and save.');
+        showNotice('Copied. Paste it into a file to keep it.', 'success');
     } else {
-        alert('Could not copy automatically. Select the JSON text and copy manually.');
+        showNotice('Could not copy automatically. Select the text and copy it yourself.', 'error');
     }
 }
 
@@ -2931,11 +2734,11 @@ async function exportTagsJSON() {
             tags: portableTags
         };
         const jsonText = JSON.stringify(data, null, 2);
-        const fileName = `infinitygrid_tags_${new Date().toISOString().slice(0, 10)}.json`;
+        const fileName = `infinitygrid_labels_${new Date().toISOString().slice(0, 10)}.json`;
         openJSONExportModal(jsonText, fileName);
     } catch (e) {
         console.error('JSON export failed:', e);
-        alert('Export failed: ' + e.message);
+        showNotice('Backup failed: ' + e.message, 'error');
     }
 }
 
@@ -2990,6 +2793,7 @@ function importJSONString(jsonString) {
         _unreadStorageData = recoveryData;
         throw new Error('The backup could not be saved on this device. No tags were imported.');
     }
+    _collectionRevision++;
     state.tags = nextTags;
     renderDashboard();
     return { addedCount, restoredSettings: false };
@@ -3016,7 +2820,7 @@ function uploadImportJSONFile() {
                 if (textarea) textarea.value = text;
                 const result = importJSONString(text);
                 closeJSONImportModal();
-                showNotice(`Imported ${result.addedCount} new tags.`, 'success');
+                showNotice(`Imported ${result.addedCount} new label${result.addedCount === 1 ? '' : 's'}.`, 'success');
             } catch (err) {
                 console.error('Import error:', err);
                 showNotice('Failed to import JSON: ' + err.message, 'error');
@@ -3040,7 +2844,7 @@ function importPastedJSON() {
 
         const result = importJSONString(text);
         closeJSONImportModal();
-        showNotice(`Imported ${result.addedCount} new tags.`, 'success');
+        showNotice(`Imported ${result.addedCount} new label${result.addedCount === 1 ? '' : 's'}.`, 'success');
     } catch (err) {
         console.error('Import error:', err);
         showNotice('Failed to import JSON: ' + err.message, 'error');
@@ -3090,7 +2894,7 @@ function showModal(id) {
     syncModalAccessibility();
     const focusTarget = id === 'clearConfirmModal'
         ? modal.querySelector('#cancelClearAllBtn')
-        : modal.querySelector('input:not([type="range"]), textarea, select, button');
+        : modal.querySelector('[data-autofocus]') || modal.querySelector('input:not([type="range"]), textarea, select, button');
     focusTarget?.focus();
 }
 
@@ -3102,7 +2906,7 @@ function hideModal(id) {
     modal.inert = false;
     syncModalAccessibility();
     if (opener?.isConnected && !opener.closest('[inert]')) opener.focus();
-    else (id === 'slotEditorModal' ? document.querySelector('.zone-inline-actions button') : null)?.focus();
+    else (id === 'slotEditorModal' ? document.querySelector('.slot-icon') : null)?.focus();
     if (!document.activeElement || document.activeElement === document.body) {
         (_modalStack.at(-1)?.modal.querySelector('button, input, select, textarea') || document.querySelector('.header-actions .btn-primary'))?.focus();
     }
@@ -3113,7 +2917,10 @@ document.addEventListener('keydown', event => {
     if (!modal) return;
     if (event.key === 'Escape') {
         event.preventDefault();
-        ({ editorModal: closeEditor, slotEditorModal: cancelZoneEdit, jsonImportModal: closeJSONImportModal, jsonExportModal: closeJSONExportModal, clearConfirmModal: closeClearAllModal })[modal.id]?.();
+        ({ editorModal: closeEditor, slotEditorModal: cancelZoneEdit, jsonImportModal: closeJSONImportModal, jsonExportModal: closeJSONExportModal, clearConfirmModal: closeClearAllModal, bulkModal: closeBulkModal })[modal.id]?.();
+    } else if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
+        event.preventDefault();
+        ({ editorModal: saveTag, bulkModal: createBulkTags })[modal.id]?.();
     } else if (event.key === 'Tab') {
         const focusable = Array.from(modal.querySelectorAll('button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), a[href], [tabindex="0"]'))
             .filter(element => element.getClientRects().length > 0);
@@ -3138,7 +2945,7 @@ async function init() {
     renderDashboard();
     updateStickyUIOffsets();
     const result = await fetchIconsFromBackend();
-    if (!result.success) showNotice('Icons could not be loaded. You can edit text tags and use Refresh to retry.', 'error');
+    if (!result.success) showNotice('Icons could not be loaded. You can still edit text; use Refresh icons to retry.', 'error');
 }
 
 // Start the app

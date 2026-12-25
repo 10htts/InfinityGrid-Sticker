@@ -1,41 +1,31 @@
 # 3MF Coloring Notes
 
-This document captures the current 3MF strategy and known slicer variability.
+How `threemf.py` stores colors, and what to check when a slicer shows them wrong.
 
-## Goal
-Produce a 3MF that imports with:
-- a base body (typically white),
-- content body for icon/text (typically black),
-- correct Z stacking for multi-material printing.
+## File structure
+- One `basematerials` group holds one entry per distinct color in the file.
+  With a single color pair, entry 1 is the base and entry 2 the content.
+- Each label has two mesh objects, `Base` and `Content`. Each points at its color
+  with `pid`/`pindex` (core 3MF, read by most slicers).
+- Each label also has an assembly object with those two parts, and one build item
+  that places it on the plate. Labels can be moved separately in the slicer.
+- `Metadata/model_settings.config` assigns an extruder to each part and
+  `Metadata/project_settings.config` lists the filament colors. Bambu Studio and
+  OrcaSlicer read these.
 
-## Current Approach
-- Frontend generates SVG content/mask from tag data.
-- Mesh data is generated for separate base/content geometry.
-- 3MF writer emits:
-  - base/material resources,
-  - object meshes for base/content,
-  - build items for slicer import.
+The default colors are a black base (`#000000`) with white content (`#FFFFFF`).
+Labels that use the same color share a filament.
 
-## Known Variability
-Different slicers interpret material assignment differently, especially for:
-- assemblies vs direct build items,
-- object-level vs component-level property references,
-- triangle-level property metadata.
+Meshes are streamed into the file one label at a time. Keep it that way: holding a
+full plate in memory exceeds the 768 MB container limit.
 
-Because of that, the same 3MF can look correct in one slicer and partially flattened/recolored in another.
+## Known variability
+Slicers differ in how they read object-level materials, assemblies, and vendor
+settings. The automated tests check strict lib3mf read-back, watertight meshes,
+and color assignments. They do not open a slicer.
 
-## Recommended Debug Process
-1. Export a minimal label (single icon + one text line).
-2. Open the 3MF as a zip and inspect `3D/3dmodel.model`.
-3. Verify:
-   - base/content objects both exist,
-   - content triangles are above base Z,
-   - material/property references are present where expected.
-4. Compare import behavior in at least two slicers.
-
-## Practical Next Improvements
-- Add explicit export mode toggle:
-  - Assembly model
-  - Split build items
-  - Single object with per-triangle materials
-- Add slicer profile presets once cross-slicer behavior is validated.
+## Debugging
+1. Export a label with one icon and one text line.
+2. Open the 3MF as a ZIP and inspect `3D/3dmodel.model`.
+3. Check that both mesh objects exist and that `pid`/`pindex` match the material group.
+4. Compare the import in at least two slicers.

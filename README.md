@@ -3,15 +3,22 @@
 InfinityGrid Sticker Designer is a self-hosted web app for creating Gridfinity-style label stickers with icon + text layouts and exporting them for printing/CAD workflows.
 
 ## Features
-- Interactive editor with slot-based icon/text editing.
+- Label editor with icons, one or two text lines, and a preview shown as it prints.
+- Two label shapes: the InfinityGrid plate with side tabs, and
+  [Cullenect](https://github.com/CullenJWebb/Cullenect-Labels) labels (1.2 mm thick, with the
+  V1 latches on one-unit labels).
+- **Add from a list**: one label per line, with patterns such as `M{3,4,5}x{8..12} | Socket head`,
+  or two columns pasted from a spreadsheet.
 - Export formats:
-  - `3MF` (multi-part, slicer-friendly color/material assignment)
+  - **Print plate**: many labels laid out on your print bed in one `3MF`
+  - `3MF` (two parts per label, with print colors already assigned)
   - `STEP` (multi-body CAD)
-  - `SVG` (2D profile/mask)
-- Batch export for all saved tags in `3MF`, `STEP`, or `SVG`.
-- JSON import/export for backup and sharing.
+  - `SVG` (outlines only, no font needed)
+- Print colors per label, flush or raised surface.
+- Select, search, duplicate, and undo deletes.
+- JSON backup and import.
 - Local icon library from `Icons_SVG/`.
-- Browser-side local storage for saved tags.
+- Labels are saved in the browser. Light and dark themes follow the system.
 
 ## Project Status
 - Actively maintained.
@@ -19,7 +26,7 @@ InfinityGrid Sticker Designer is a self-hosted web app for creating Gridfinity-s
 - Contributions are welcome.
 
 ## Stack
-- Frontend: `index.html`, `assets/js/app.js`, `assets/css/app.css`
+- Frontend: `index.html`, `assets/js/`, `assets/css/app.css` (no build step)
 - Backend: FastAPI + Build123d (`server.py`)
 - Packaging: Docker (`Dockerfile`, `docker-compose.yml`)
 
@@ -43,7 +50,7 @@ Install development dependencies with `python -m pip install -r requirements-dev
 Run the regression checks (Node.js 22+ and the Python dependencies are required):
 
 ```sh
-node --check assets/js/app.js
+for file in assets/js/*.js; do node --check "$file"; done
 node --test tests/frontend-*.test.cjs
 python -m unittest discover -s tests -v
 ```
@@ -54,10 +61,9 @@ remain necessary for layout, keyboard navigation, and download behavior. GitHub 
 runs these automated checks on pushes and pull requests.
 
 See [the validation report](docs/VALIDATION.md) for findings, local evidence, and remaining work.
-Tags are saved on the current device; use Export JSON for portable backups.
-Search and pagination keep large collections manageable. Clear All asks for
-confirmation and removes the entire saved collection, including hidden pages and
-search results. Export JSON before clearing if you need a backup.
+Labels are saved on the current device; use **Back up** for a portable JSON file.
+**Clear all** asks for confirmation and removes the entire saved collection,
+including hidden pages and search results. Back up first if you may need it.
 
 ## Docker
 Build and run locally:
@@ -71,10 +77,14 @@ Forks should update the image reference to their own registry/image.
 Runtime note: export workers use temporary files. In hardened deployments (`read_only: true`), keep a writable `/tmp` mount (tmpfs is recommended).
 
 The Compose defaults reserve 768 MB of memory and a 64 MB `/tmp` mount. CAD runs
-in a separate process for each export, with one active worker and up to eight
+in a separate process for each request, with one active worker and up to eight
 active/waiting requests. Default limits are 75 seconds for native work and 85
 seconds for the queue plus native work. A client disconnect terminates its work.
 Uploads are bounded before multipart parsing, including chunked requests.
+
+The browser splits large collections into requests of up to 40 labels (12 for
+STEP), so big exports stay inside those limits. A collection larger than 40 labels
+produces more than one print plate.
 
 Export admission defaults to 12 requests/minute per direct peer with a burst of
 eight. Forwarded IP headers are not trusted: clients behind the same reverse
@@ -94,16 +104,37 @@ carrying its validation ownership label. Publishing to GHCR requires the GitHub
 Actions validation job to pass first.
 
 ## API
+- `GET /healthz`: liveness check, used by the Docker health check.
 - `GET /api/icons`
-- `POST /api/export_step`
-- `POST /api/export_3mf`
+- `POST /api/export_step`, `POST /api/export_3mf`: one label as form data
+  (`svg_file`, `width`, `height`, `style`, optional `base_color` and `content_color` as `#rrggbb`,
+  optional `label_shape`: `classic` or `cullenect`).
+- `POST /api/export_batch`: up to 100 labels as JSON. `output` is `plate` (one 3MF),
+  `3mf`, or `step` (both ZIP archives). The request-size and time limits still apply.
+
+  ```json
+  {
+    "output": "plate",
+    "style": "flush",
+    "labels": [
+      {"name": "M3x8", "svg": "<svg ...>", "width": 34.5, "height": 10.5,
+       "x": 5, "y": 5, "base_color": "#000000", "content_color": "#FFFFFF",
+       "label_shape": "classic"}
+    ]
+  }
+  ```
+
+SVG input must contain filled paths. Text elements are not converted.
 
 ## Repository Layout
-- `server.py`: API, export queue, and 3MF packaging.
+- `server.py`: API, validation, and export queue.
 - `cad_worker.py`: isolated native geometry generation.
+- `threemf.py`: 3MF writer (materials, plate layout, slicer settings).
 - `request_limits.py`: request-body and export admission limits.
 - `index.html`: UI shell.
-- `assets/js/app.js`: frontend state/render/export flows.
+- `assets/js/app.js`: editor, label rendering, storage, and single exports.
+- `assets/js/contours.js`: traces rendered labels into smooth outlines.
+- `assets/js/collection.js`: add from a list, plate layout, and collection exports.
 - `assets/css/app.css`: styling.
 - `Icons_SVG/`: icon source assets.
 - `bases/`: base STL assets used by export routines.

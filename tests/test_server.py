@@ -50,10 +50,11 @@ class ExportApiTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_rejects_bad_dimensions_and_styles_before_cad(self):
-        with patch.object(server, "build_step_worker") as worker:
+        with patch.object(server, "_cad_process_runner") as worker:
             for fields in (
                 {"width": "0"}, {"width": "-1"}, {"height": "301"},
                 {"width": "nan"}, {"height": "inf"}, {"style": "invalid"},
+                {"base_color": "red"}, {"content_color": "#12345"},
             ):
                 with self.subTest(fields=fields):
                     response = await self.export(**fields)
@@ -61,7 +62,7 @@ class ExportApiTests(unittest.IsolatedAsyncioTestCase):
             worker.assert_not_called()
 
     async def test_rejects_invalid_svg_before_cad(self):
-        with patch.object(server, "build_step_worker") as worker:
+        with patch.object(server, "_cad_process_runner") as worker:
             for svg in (
                 b"", b"\xff", b"not xml", b"<html/>",
                 b'<!DOCTYPE svg [<!ENTITY x "hello">]><svg/>',
@@ -74,7 +75,7 @@ class ExportApiTests(unittest.IsolatedAsyncioTestCase):
             worker.assert_not_called()
 
     async def test_rejects_large_upload(self):
-        with patch.object(server, "build_step_worker") as worker:
+        with patch.object(server, "_cad_process_runner") as worker:
             response = await self.export(svg=b" " * (server.MAX_SVG_BYTES + 1))
             self.assertEqual(response.status_code, 413, response.text)
             response = await self.export(svg=b" " * (server.MAX_SVG_BYTES + 65537))
@@ -82,20 +83,86 @@ class ExportApiTests(unittest.IsolatedAsyncioTestCase):
             worker.assert_not_called()
 
     async def test_both_export_formats_return_downloads(self):
-        async def runner(extension, svg, width, height, style):
-            self.assertEqual((width, height, style), (34.5, 10.5, "raised"))
+        async def runner(extension, labels, style):
+            self.assertEqual(style, "raised")
+            self.assertEqual({key: labels[0][key] for key in ("width", "height", "base_color", "content_color")}, {
+                "width": 34.5, "height": 10.5, "base_color": "#112233", "content_color": "#FFFFFF"})
             return b"cad-file"
 
         for extension, media_type in (("step", "application/octet-stream"), ("3mf", "model/3mf")):
             with self.subTest(extension=extension), patch.object(server, "_cad_process_runner", runner):
-                response = await self.export(extension=extension, style="raised")
+                response = await self.export(extension=extension, style="raised", base_color="#112233")
                 self.assertEqual(response.status_code, 200, response.text)
                 self.assertEqual(response.content, b"cad-file")
                 self.assertEqual(response.headers["content-type"], media_type)
                 self.assertIn(f"multicolor_label.{extension}", response.headers["content-disposition"])
 
+    async def test_batch_validates_every_label_before_cad(self):
+        good = {"name": "ok", "svg": SVG.decode(), "width": 34.5, "height": 10.5}
+        with patch.object(server, "_cad_process_runner") as worker:
+            for payload in (
+                {"labels": []},
+                {"labels": [good] * (server.MAX_BATCH_LABELS + 1)},
+                {"labels": [good], "output": "exe"},
+                {"labels": [good, {**good, "width": 0}]},
+                {"labels": [good, {**good, "x": -1}]},
+                {"labels": [good, {**good, "base_color": "red"}]},
+                {"labels": [good, {**good, "svg": '<svg><image href="file:///x"/></svg>'}]},
+                {"labels": [good, {**good, "svg": "not xml"}]},
+            ):
+                response = await self.client.post("/api/export_batch", json=payload)
+                self.assertEqual(response.status_code, 422, response.text)
+            worker.assert_not_called()
+
+    async def test_batch_outputs_choose_format_and_download_name(self):
+        seen = []
+
+        async def runner(extension, labels, style):
+            seen.append((extension, len(labels), labels[1]["x"], labels[1]["label_shape"], style))
+            return b"cad-file"
+
+        labels = [{"svg": SVG.decode(), "width": 34.5, "height": 10.5, "x": x, "label_shape": "cullenect"}
+                  for x in (5, 50)]
+        with patch.object(server, "_cad_process_runner", runner):
+            for output, extension, filename in (
+                ("plate", "3mf", "infinitygrid_plate.3mf"),
+                ("3mf", "3mf.zip", "infinitygrid_3mf_labels.zip"),
+                ("step", "step.zip", "infinitygrid_step_labels.zip"),
+            ):
+                response = await self.client.post(
+                    "/api/export_batch", json={"labels": labels, "output": output, "style": "raised"})
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertIn(filename, response.headers["content-disposition"])
+                self.assertEqual(seen[-1], (extension, 2, 50, "cullenect", "raised"))
+
+    async def test_single_exports_pass_a_known_label_shape(self):
+        shapes = []
+
+        async def runner(extension, labels, style):
+            shapes.append(labels[0]["label_shape"])
+            return b"cad-file"
+
+        with patch.object(server, "_cad_process_runner", runner):
+            for extension in ("3mf", "step"):
+                for shape, status in ((None, 200), ("cullenect", 200), ("round", 422)):
+                    data = {"width": "34.5", "height": "10.5", **({"label_shape": shape} if shape else {})}
+                    response = await self.client.post(
+                        f"/api/export_{extension}", data=data, files={"svg_file": ("label.svg", SVG, "image/svg+xml")})
+                    self.assertEqual(response.status_code, status, response.text)
+        self.assertEqual(shapes, ["classic", "cullenect"] * 2)
+
+    async def test_failed_batch_names_the_label_without_leaking_details(self):
+        async def runner(extension, labels, style):
+            raise server.CADWorkerFailed("Label 2: cannot read /private/secret.svg")
+
+        with patch.object(server, "_cad_process_runner", runner):
+            response = await self.export()
+        self.assertEqual(response.status_code, 422)
+        self.assertIn("Label 2 could not be built", response.text)
+        self.assertNotIn("private", response.text)
+
     async def test_failed_cad_releases_queue_slot_and_hides_internal_paths(self):
-        async def runner(extension, svg, width, height, style):
+        async def runner(extension, labels, style):
             raise server.CADWorkerFailed("Failed reading C:/private/secret.svg")
 
         with patch.object(server, "_cad_process_runner", runner):
@@ -106,7 +173,7 @@ class ExportApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(server.app.state.export_limiter.borrowed_tokens, 0)
 
     async def test_cad_timeout_returns_gateway_timeout_after_watcher(self):
-        async def runner(extension, svg, width, height, style):
+        async def runner(extension, labels, style):
             raise server.CADWorkerTimeout("test timeout")
 
         with patch.object(server, "_cad_process_runner", runner):
@@ -116,7 +183,7 @@ class ExportApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(server.app.state.export_limiter.borrowed_tokens, 0)
 
     async def test_request_deadline_returns_gateway_timeout_without_exception_group(self):
-        async def runner(extension, svg, width, height, style):
+        async def runner(extension, labels, style):
             await anyio.sleep(1)
             return b"late"
 
@@ -133,7 +200,7 @@ class ExportApiTests(unittest.IsolatedAsyncioTestCase):
         active = 0
         max_active = 0
 
-        async def runner(extension, svg, width, height, style):
+        async def runner(extension, labels, style):
             nonlocal active, max_active
             active += 1
             max_active = max(max_active, active)
@@ -164,7 +231,7 @@ class ExportApiTests(unittest.IsolatedAsyncioTestCase):
         entered = threading.Event()
         release = threading.Event()
 
-        async def runner(extension, svg, width, height, style):
+        async def runner(extension, labels, style):
             entered.set()
             await anyio.sleep(3)
             return b"cad-file"
@@ -185,7 +252,7 @@ class ExportApiTests(unittest.IsolatedAsyncioTestCase):
         entered = threading.Event()
         release = threading.Event()
 
-        async def runner(extension, svg, width, height, style):
+        async def runner(extension, labels, style):
             entered.set()
             await anyio.sleep(3)
             return b"cad-file"
@@ -196,8 +263,8 @@ class ExportApiTests(unittest.IsolatedAsyncioTestCase):
             with scope:
                 request = server.Request({"type": "http", "app": server.app})
                 upload = server.UploadFile(file=io.BytesIO(SVG), filename="label.svg")
-                await server._export_response(
-                    request, upload, 34.5, 10.5, "flush", None, "step", "application/octet-stream"
+                await server._single_export(
+                    request, upload, 34.5, 10.5, "flush", "#000000", "#FFFFFF", "classic", "step", "application/octet-stream"
                 )
 
         with patch.object(server, "_cad_process_runner", runner):
@@ -234,7 +301,8 @@ class ExportApiTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(response.headers["cache-control"], policy)
 
     async def test_private_project_files_are_not_served(self):
-        for path in ("/server.py", "/.env", "/.git/config", "/requirements.txt"):
+        for path in ("/server.py", "/.env", "/.git/config", "/requirements.txt",
+                     "/icons/README.md", "/icons/.claude/settings.local.json"):
             with self.subTest(path=path):
                 self.assertEqual((await self.client.get(path)).status_code, 404)
 

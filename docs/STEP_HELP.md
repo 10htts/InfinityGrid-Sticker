@@ -4,7 +4,7 @@
 STEP export provides CAD-friendly multi-body geometry for downstream editing and CAM workflows.
 
 ## Current Behavior
-- Backend receives SVG + dimensions from the frontend.
+- The frontend traces the label into filled outlines and sends them as SVG with the dimensions.
 - Build123d constructs base/content solids.
 - Export uses Build123d STEP exporter.
 

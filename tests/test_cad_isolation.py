@@ -51,14 +51,14 @@ class IsolatedCadProcessTests(unittest.IsolatedAsyncioTestCase):
             server, "_start_cad_process", self._fake_start("hang", processes)
         ):
             with self.assertRaises(server.CADWorkerTimeout):
-                await server._run_isolated_export("step", "<svg/>", 1, 1, "flush")
+                await server._run_isolated_export("step", [], "flush")
         self.assertTrue(processes)
         self.assertIsNotNone(processes[0].poll())
 
         next_processes = []
         with patch.object(server, "_start_cad_process", self._fake_start("ok", next_processes)):
             self.assertEqual(
-                await server._run_isolated_export("step", "<svg/>", 1, 1, "flush"),
+                await server._run_isolated_export("step", [], "flush"),
                 b"fake-cad",
             )
         self.assertIsNotNone(next_processes[0].poll())
@@ -67,13 +67,13 @@ class IsolatedCadProcessTests(unittest.IsolatedAsyncioTestCase):
         crashed = []
         with patch.object(server, "_start_cad_process", self._fake_start("crash", crashed)):
             with self.assertRaises(server.CADWorkerCrashed):
-                await server._run_isolated_export("step", "<svg/>", 1, 1, "flush")
+                await server._run_isolated_export("step", [], "flush")
         self.assertEqual(crashed[0].poll(), 23)
 
         recovered = []
         with patch.object(server, "_start_cad_process", self._fake_start("ok", recovered)):
             self.assertEqual(
-                await server._run_isolated_export("step", "<svg/>", 1, 1, "flush"),
+                await server._run_isolated_export("step", [], "flush"),
                 b"fake-cad",
             )
         self.assertIsNotNone(recovered[0].poll())
@@ -82,7 +82,7 @@ class IsolatedCadProcessTests(unittest.IsolatedAsyncioTestCase):
         processes = []
         with patch.object(server, "_start_cad_process", self._fake_start("hang", processes)):
             pending = asyncio.create_task(
-                server._run_isolated_export("step", "<svg/>", 1, 1, "flush")
+                server._run_isolated_export("step", [], "flush")
             )
             for _ in range(20):
                 if processes:
@@ -114,8 +114,8 @@ class IsolatedCadProcessTests(unittest.IsolatedAsyncioTestCase):
             upload = server.UploadFile(file=io.BytesIO(b"<svg/>"), filename="label.svg")
             with patch.object(server, "_start_cad_process", start):
                 pending = asyncio.create_task(
-                    server._export_response(
-                        request, upload, 1, 1, "flush", None, "step", "application/octet-stream"
+                    server._single_export(
+                        request, upload, 1, 1, "flush", "#000000", "#FFFFFF", "classic", "step", "application/octet-stream"
                     )
                 )
                 with self.assertRaises(server.HTTPException) as stopped:

@@ -4,176 +4,184 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <meta name="theme-color" content="#0A0A0F">
-    <meta name="description" content="Design custom InfinityGrid tags, save your collection, and export printable 3MF, STEP or SVG files.">
+    <meta name="color-scheme" content="light dark">
+    <meta name="theme-color" content="#f1f2f4" media="(prefers-color-scheme: light)">
+    <meta name="theme-color" content="#16181c" media="(prefers-color-scheme: dark)">
+    <meta name="description" content="Design InfinityGrid bin labels, save your collection, and export printable 3MF, STEP or SVG files.">
     <title>InfinityGrid Sticker Designer</title>
     <link rel="icon" type="image/svg+xml" href="/favicon.svg">
     <link rel="icon" type="image/png" sizes="32x32" href="/AppIcon.png">
     <link rel="apple-touch-icon" href="/AppIcon.png">
-    <link rel="stylesheet" href="assets/css/app.css?v=20260907">
-
+    <link rel="stylesheet" href="assets/css/app.css?v=20261224">
 </head>
 
 <body>
-    <a class="skip-link" href="#dashboard">Skip to your tags</a>
+    <a class="skip-link" href="#dashboard">Skip to your labels</a>
     <header class="header">
-        <div class="header-brand">
-            <h1>InfinityGrid Sticker Designer</h1>
-            <p class="header-description">Design, save and export printable tags.</p>
-        </div>
-        <div class="header-actions">
-            <span id="iconCount" class="icon-count" role="status"></span>
-            <button class="btn btn-secondary btn-sm" onclick="refreshIcons()" title="Reload the icon library">
-                ↻ Refresh
-            </button>
-            <button class="btn btn-primary btn-sm" onclick="openEditor()">
-                + New Tag
-            </button>
+        <h1><img src="/favicon.svg" alt="" width="28" height="28"> InfinityGrid <span>Sticker Designer</span></h1>
+        <div class="button-row">
+            <button type="button" class="btn btn-quiet" onclick="refreshIcons()" title="Reload the icon library">Refresh icons <span id="iconCount" class="count"></span></button>
+            <button type="button" class="btn" onclick="openBulkModal()">Add from a list</button>
+            <button type="button" class="btn btn-primary" onclick="openEditor()">New label</button>
         </div>
     </header>
 
-    <main class="dashboard" id="dashboard" tabindex="-1" aria-label="Your tag collection">
-        <!-- Tags will be rendered here -->
-    </main>
+    <main class="dashboard" id="dashboard" tabindex="-1" aria-label="Your label collection"></main>
 
-    <!-- Editor Modal -->
+    <!-- Label editor -->
     <div class="modal-overlay" id="editorModal">
         <div class="modal editor-modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle" tabindex="-1">
             <div class="modal-header">
-                <h2 id="modalTitle">Create New Tag</h2>
-                <button class="modal-close" onclick="closeEditor()" aria-label="Close tag editor">&times;</button>
+                <h2 id="modalTitle">New label</h2>
+                <button type="button" class="btn-icon" onclick="closeEditor()" aria-label="Close label editor">&times;</button>
             </div>
             <div class="modal-body editor-body">
-                <div class="editor-section editor-setup">
-                    <div class="setup-grid">
-                        <div class="setup-cell" id="sizeSelector"></div>
-                        <div class="setup-cell" id="leftLayoutSelector"></div>
-                        <div class="setup-cell" id="rightLayoutSelector"></div>
-                    </div>
-                </div>
-
-                <!-- Interactive Preview -->
-                <div class="editor-section editor-preview">
-                    <h3>Preview</h3>
-                    <p class="preview-hint" id="previewInstructions">Select an icon or text slot to edit it.</p>
-                    <div class="canvas-container">
-                        <div class="canvas-wrapper" id="canvasWrapper">
-                            <div class="canvas" id="canvas" aria-label="Tag preview" aria-describedby="previewInstructions"></div>
+                <div class="editor-main">
+                    <div class="stage" id="previewStage">
+                        <div class="label-plate" id="canvasWrapper">
+                            <div class="label-face canvas" id="canvas" aria-label="Label preview"></div>
                         </div>
                     </div>
+                    <p class="hint">Shown as it prints. <span id="shapeHint"></span> Click a slot to edit it.</p>
+                    <div class="setup-grid">
+                        <div class="field" id="sizeSelector"></div>
+                        <div class="field" id="shapeSelector"></div>
+                        <div class="field" id="leftLayoutSelector"></div>
+                        <div class="field" id="rightLayoutSelector"></div>
+                    </div>
                 </div>
-                <div class="editor-section editor-controls">
-                    <h3>Slot settings</h3>
-                    <div id="zoneInlineEditor" class="zone-inline-editor"></div>
+                <div id="zoneInlineEditor" class="editor-controls"></div>
+            </div>
+            <div class="modal-footer editor-footer">
+                <div class="export-row">
+                    <div class="field">
+                        <label for="exportFormatSelect">Download as</label>
+                        <select id="exportFormatSelect" onchange="syncExportOptions()">
+                            <option value="3mf" selected>3MF (two colors)</option>
+                            <option value="step">STEP (CAD)</option>
+                            <option value="svg">SVG outlines</option>
+                        </select>
+                    </div>
+                    <div class="field" id="exportStyleField">
+                        <label for="exportStyleSelect">Surface</label>
+                        <select id="exportStyleSelect">
+                            <option value="flush" selected>Flush</option>
+                            <option value="raised">Raised</option>
+                        </select>
+                    </div>
+                    <button type="button" id="downloadExportBtn" class="btn" onclick="downloadCurrentExport()">Download</button>
                 </div>
+                <div class="button-row modal-primary-actions">
+                    <button type="button" class="btn" onclick="saveAndNew()" title="Save, then keep this design as the start of the next label">Save and add another</button>
+                    <button type="button" class="btn btn-primary" onclick="saveTag()" title="Ctrl+Enter">Save</button>
+                </div>
+                <div class="footer-note">
+                    <span class="tag-name" id="autoTagName"></span>
+                    <span id="singleExportStatus" class="status-text" role="status"></span>
+                </div>
+            </div>
+        </div>
+    </div>
 
+    <!-- Add from a list -->
+    <div class="modal-overlay" id="bulkModal" onclick="if (event.target === this) closeBulkModal()">
+        <div class="modal" role="dialog" aria-modal="true" aria-labelledby="bulkTitle" tabindex="-1">
+            <div class="modal-header">
+                <h2 id="bulkTitle">Add from a list</h2>
+                <button type="button" class="btn-icon" onclick="closeBulkModal()" aria-label="Close">&times;</button>
+            </div>
+            <div class="modal-body stack">
+                <div class="field">
+                    <label for="bulkTemplate">Copy size, shape, icons and colors from</label>
+                    <select id="bulkTemplate" onchange="updateBulkPreview()"></select>
+                </div>
+                <div class="field">
+                    <label for="bulkText">One label per line</label>
+                    <textarea id="bulkText" data-autofocus spellcheck="false" rows="7" oninput="updateBulkPreview()"
+                        aria-describedby="bulkHelp" placeholder="M3x{6,8,10,12} | Socket head&#10;Washers | M3&#10;Resistor {1..5}k"></textarea>
+                    <p class="hint" id="bulkHelp"><code>|</code> starts the second line. <code>{6,8,10}</code> and <code>{1..5}</code> make one label for each value. You can also paste two spreadsheet columns.</p>
+                </div>
+                <div class="stage stage-small" id="bulkPreview"></div>
+                <p id="bulkStatus" class="status-text" role="status"></p>
             </div>
             <div class="modal-footer">
-                <div class="auto-name">
-                    Tag name: <strong id="autoTagName">-</strong>
-                </div>
-                <div class="modal-actions modal-export-row">
-                    <div class="form-group modal-export-field">
-                        <label for="exportFormatSelect">Download format</label>
-                        <select id="exportFormatSelect" class="form-select">
-                            <option value="3mf" selected>3MF (Multi-Color)</option>
-                            <option value="step">STEP (Multi-Body)</option>
-                            <option value="svg">SVG Profile</option>
-                        </select>
-                    </div>
-                    <div class="form-group modal-export-field">
-                        <label for="exportStyleSelect">Text style</label>
-                        <select id="exportStyleSelect" class="form-select">
-                            <option value="flush" selected>Flush Text</option>
-                            <option value="raised">Raised Text</option>
-                        </select>
-                    </div>
-                    <button id="downloadExportBtn" class="btn btn-secondary" onclick="downloadCurrentExport()"
-                        title="Download selected format" aria-label="Download selected format">Download</button>
-                </div>
-                <div id="singleExportStatus" class="export-status" aria-live="polite"></div>
-                <div class="modal-actions modal-primary-actions">
-                    <button class="btn btn-secondary" onclick="closeEditor()">Cancel</button>
-                    <button class="btn btn-primary" onclick="saveTag()">Save</button>
-                    <button class="btn btn-secondary btn-add-another" onclick="saveAndNew()"
-                        title="Save and create new tag">Save + New</button>
-                </div>
+                <button type="button" class="btn" onclick="closeBulkModal()">Cancel</button>
+                <button type="button" class="btn btn-primary" id="bulkCreateBtn" onclick="createBulkTags()">Add labels</button>
             </div>
         </div>
     </div>
 
-    <!-- Slot Editor Popup -->
-    <div class="modal-overlay slot-editor-overlay" id="slotEditorModal"
-        onclick="if (event.target === this) cancelZoneEdit()">
-        <div class="modal slot-editor-modal" role="dialog" aria-modal="true" aria-label="Choose an icon" tabindex="-1" onclick="event.stopPropagation()">
-            <div id="slotEditorPanel" class="zone-editor-panel"></div>
+    <!-- Icon picker -->
+    <div class="modal-overlay" id="slotEditorModal" onclick="if (event.target === this) cancelZoneEdit()">
+        <div class="modal picker-modal" role="dialog" aria-modal="true" aria-label="Choose an icon" tabindex="-1">
+            <div id="slotEditorPanel"></div>
         </div>
     </div>
 
-    <!-- JSON Export Popup -->
+    <!-- Backup -->
     <div class="modal-overlay" id="jsonExportModal" onclick="if (event.target === this) closeJSONExportModal()">
-        <div class="modal json-export-modal" role="dialog" aria-modal="true" aria-labelledby="jsonExportTitle" tabindex="-1" onclick="event.stopPropagation()">
+        <div class="modal" role="dialog" aria-modal="true" aria-labelledby="jsonExportTitle" tabindex="-1">
             <div class="modal-header">
-                <h2 id="jsonExportTitle">Export Tags JSON</h2>
-                <button class="modal-close" onclick="closeJSONExportModal()" aria-label="Close JSON export">&times;</button>
+                <h2 id="jsonExportTitle">Back up your labels</h2>
+                <button type="button" class="btn-icon" onclick="closeJSONExportModal()" aria-label="Close backup">&times;</button>
             </div>
-            <div class="modal-body">
-                <div class="preview-hint" style="margin-bottom:0.5rem;">Use Share, Copy, or Download to save your
-                    backup.</div>
-                <div class="json-export-actions">
-                    <button class="btn btn-secondary" onclick="downloadExportedJSON()">Download</button>
-                    <button class="btn btn-secondary" id="jsonShareBtn" onclick="shareExportedJSON()">Share</button>
-                    <button class="btn btn-primary" onclick="copyExportedJSON()">Copy</button>
+            <div class="modal-body stack">
+                <p class="hint">Labels are stored in this browser only. Keep a copy, or use it to move them to another device.</p>
+                <div class="field">
+                    <label for="jsonExportText" id="jsonExportFilename"></label>
+                    <textarea id="jsonExportText" class="code" rows="10" readonly spellcheck="false"></textarea>
                 </div>
-                <label class="zone-label" for="jsonExportText">Your tag backup</label>
-                <textarea id="jsonExportText" class="zone-input json-export-text" readonly spellcheck="false"></textarea>
-                <div class="preview-hint" style="margin-top:0.5rem;">Filename: <span id="jsonExportFilename"></span>
-                </div>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn" id="jsonShareBtn" onclick="shareExportedJSON()">Share</button>
+                <button type="button" class="btn" onclick="copyExportedJSON()">Copy</button>
+                <button type="button" class="btn btn-primary" onclick="downloadExportedJSON()">Download</button>
             </div>
         </div>
     </div>
 
-    <!-- JSON Import Popup -->
+    <!-- Import -->
     <div class="modal-overlay" id="jsonImportModal" onclick="if (event.target === this) closeJSONImportModal()">
-        <div class="modal json-import-modal" role="dialog" aria-modal="true" aria-labelledby="jsonImportTitle" tabindex="-1" onclick="event.stopPropagation()">
+        <div class="modal" role="dialog" aria-modal="true" aria-labelledby="jsonImportTitle" tabindex="-1">
             <div class="modal-header">
-                <h2 id="jsonImportTitle">Import Tags JSON</h2>
-                <button class="modal-close" onclick="closeJSONImportModal()" aria-label="Close JSON import">&times;</button>
+                <h2 id="jsonImportTitle">Import a backup</h2>
+                <button type="button" class="btn-icon" onclick="closeJSONImportModal()" aria-label="Close import">&times;</button>
             </div>
-            <div class="modal-body">
-                <div class="preview-hint" style="margin-bottom:0.5rem;">Upload a JSON file or paste JSON content.</div>
-                <div class="json-import-actions">
-                    <button class="btn btn-secondary" onclick="uploadImportJSONFile()">Upload JSON File</button>
-                    <button class="btn btn-primary" onclick="importPastedJSON()">Import Pasted JSON</button>
+            <div class="modal-body stack">
+                <p class="hint">Labels you already have are kept; only new ones are added.</p>
+                <div class="field">
+                    <label for="jsonImportText">Paste the backup, or choose its file</label>
+                    <textarea id="jsonImportText" class="code" rows="10" spellcheck="false"></textarea>
                 </div>
-                <label class="zone-label" for="jsonImportText">Tag backup JSON</label>
-                <textarea id="jsonImportText" class="zone-input json-import-text" spellcheck="false"
-                    placeholder="Paste JSON here..."></textarea>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn" onclick="uploadImportJSONFile()">Choose file</button>
+                <button type="button" class="btn btn-primary" onclick="importPastedJSON()">Import pasted text</button>
             </div>
         </div>
     </div>
 
-    <!-- Clear All Confirmation -->
+    <!-- Clear all -->
     <div class="modal-overlay" id="clearConfirmModal" onclick="if (event.target === this) closeClearAllModal()">
-        <div class="modal clear-confirm-modal" role="dialog" aria-modal="true" aria-labelledby="clearConfirmTitle"
-            aria-describedby="clearConfirmMessage" tabindex="-1" onclick="event.stopPropagation()">
+        <div class="modal" role="alertdialog" aria-modal="true" aria-labelledby="clearConfirmTitle"
+            aria-describedby="clearConfirmMessage" tabindex="-1">
             <div class="modal-header">
-                <h2 id="clearConfirmTitle">Clear all tags?</h2>
-                <button class="modal-close" onclick="closeClearAllModal()" aria-label="Cancel clearing all tags">&times;</button>
+                <h2 id="clearConfirmTitle">Clear all labels?</h2>
             </div>
             <div class="modal-body">
-                <p id="clearConfirmMessage" class="clear-confirm-message"></p>
+                <p id="clearConfirmMessage"></p>
             </div>
-            <div class="modal-footer clear-confirm-actions">
-                <button type="button" class="btn btn-secondary" id="cancelClearAllBtn" onclick="closeClearAllModal()">Cancel</button>
-                <button type="button" class="btn btn-danger" id="confirmClearAllBtn" onclick="confirmClearAll()">Clear all tags</button>
+            <div class="modal-footer">
+                <button type="button" class="btn" id="cancelClearAllBtn" onclick="closeClearAllModal()">Keep labels</button>
+                <button type="button" class="btn btn-danger" id="confirmClearAllBtn" onclick="confirmClearAll()">Clear all labels</button>
             </div>
         </div>
     </div>
 
     <script src="/assets/vendor/jszip.min.js"></script>
-    <script src="assets/js/app.js?v=20260907"></script>
+    <script src="/assets/js/contours.js?v=20261224"></script>
+    <script src="/assets/js/collection.js?v=20261224"></script>
+    <script src="/assets/js/app.js?v=20261224"></script>
 </body>
 
 </html>
-
