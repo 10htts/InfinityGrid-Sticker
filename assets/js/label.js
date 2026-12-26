@@ -55,9 +55,16 @@ function getLabelSize(tag) {
     };
 }
 
+/** Flat plate controls describe the finished object. Saved sizes remain face sizes. */
+function describeFlatSize(tag, fit = 0) {
+    const { width, depth } = getFootprint(tag, fit);
+    return `${Number(width.toFixed(3))} × ${Number(depth.toFixed(3))} mm`;
+}
+
 /** "1 unit", or "50 × 20 mm" for a custom size. */
 function describeLabelSize(tag) {
     if (tag.size !== 'custom') return CONFIG.baseSizes[tag.size].label;
+    if (tag.labelShape === 'plain') return describeFlatSize(tag);
     const { width, height } = getLabelSize(tag);
     return `${width} × ${height} mm`;
 }
@@ -357,6 +364,35 @@ function createTextSVGElement(text, x, y, fontSize, anchor, color = 'black') {
     return `<text x="${x}" y="${y}" font-size="${svgFontSize}" text-anchor="${anchor}" dominant-baseline="central" fill="${escapeXml(color)}" stroke="${escapeXml(color)}" stroke-width="${strokeWidth}" paint-order="stroke fill">${escapeXml(text)}</text>\n`;
 }
 
+// Colour fonts can ignore SVG fill or disappear from SVG images entirely.
+// Draw the whole line together to preserve shaping, then use only its alpha
+// as a mask for the label ink. The print preview and all exports share it.
+function emojiLineImage(text, slot, fontSize, align, color) {
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.ceil(slot.w * TRACE_PX_PER_MM));
+    canvas.height = Math.max(1, Math.ceil(slot.h * TRACE_PX_PER_MM));
+    const ctx = canvas.getContext('2d');
+    const size = fontSize * SVG_TEXT_SCALE * TRACE_PX_PER_MM;
+    ctx.font = `${TEXT_FONT_WEIGHT} ${size}px ${TEXT_FONT_FAMILY}`;
+    ctx.lineWidth = Math.max(0.04 * TRACE_PX_PER_MM, size * TEXT_STROKE_RATIO);
+    const metrics = ctx.measureText(text);
+    const width = metrics.actualBoundingBoxLeft + metrics.actualBoundingBoxRight + ctx.lineWidth;
+    const height = metrics.actualBoundingBoxAscent + metrics.actualBoundingBoxDescent + ctx.lineWidth;
+    const scale = Math.min(1, canvas.width / width, canvas.height / height);
+    const x = align === 'left' ? 0 : (canvas.width - scale * width) / 2;
+    ctx.translate(x, (canvas.height - scale * height) / 2);
+    ctx.scale(scale, scale);
+    const start = metrics.actualBoundingBoxLeft + ctx.lineWidth / 2;
+    const baseline = metrics.actualBoundingBoxAscent + ctx.lineWidth / 2;
+    ctx.strokeText(text, start, baseline);
+    ctx.fillText(text, start, baseline);
+    ctx.resetTransform();
+    ctx.globalCompositeOperation = 'source-in';
+    ctx.fillStyle = color;
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    return `<image x="${slot.x}" y="${slot.y}" width="${slot.w}" height="${slot.h}" preserveAspectRatio="none" href="${canvas.toDataURL()}"/>`;
+}
+
 function calculateFontSize(text, availableWidth, maxHeight) {
     if (!text || availableWidth <= 0 || maxHeight <= 0) {
         return 0;
@@ -575,7 +611,9 @@ async function generateSVGString(tag, forceBlack = false, { skipText = false } =
             const text = cell.texts[slot.index] || '';
             if (!text) continue;
             const { fontSize, x, y, anchor } = fitText(text, slot, cell.textAlign);
-            content += createTextSVGElement(text, x, y, fontSize, anchor, contentColor);
+            content += /[\p{Extended_Pictographic}\p{Regional_Indicator}\u20e3]/u.test(text)
+                ? emojiLineImage(text, slot, fontSize, cell.textAlign, contentColor)
+                : createTextSVGElement(text, x, y, fontSize, anchor, contentColor);
         }
     }
     return `<?xml version="1.0" encoding="UTF-8"?>

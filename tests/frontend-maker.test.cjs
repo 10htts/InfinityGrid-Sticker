@@ -628,3 +628,25 @@ test('a print warning is not hidden by the offer to draw a screw', () => {
     const offer = note.innerHTML.indexOf('Draw this');
     assert.ok(warning >= 0 && offer > warning, note.innerHTML);
 });
+
+test('flat sizes edit the outside dimensions while saved labels keep their printable faces', () => {
+    const old = label('legacy', 'Café', { size: 'custom', labelShape: 'plain', customWidth: 40, customHeight: 12 });
+    const app = start({ tags: [old] });
+    const { context } = app;
+    assert.equal(context.describeLabelSize(app.saved[0]), '41 × 13 mm');
+    context._makerSetSize({ size: 'custom', labelShape: 'plain' });
+    for (const [field, valueAsNumber] of [['customWidth', 40], ['customHeight', 12]]) {
+        const target = { dataset: { field }, valueAsNumber, matches: () => false };
+        context._makerInput({ target });
+        context._makerLimitSize(target);
+    }
+    assert.equal(context._makerStatus(), '40 × 12 mm');
+    assert.deepEqual(plain(context.getLabelSize(app.shown)), { width: 39, height: 11 });
+    assert.deepEqual(plain(context.getFootprint(app.shown)), { width: 40, depth: 12 });
+    assert.equal(context.describeFlatSize(app.shown, -0.2), '39.8 × 11.8 mm');
+    assert.equal(context.describeLabelSize(app.saved[0]), '41 × 13 mm');
+    context._makerLimitSize({ dataset: { field: 'customWidth' }, valueAsNumber: 1 });
+    assert.equal(context.getFootprint(app.shown).width, 9);
+    context._makerLimitSize({ dataset: { field: 'customHeight' }, valueAsNumber: 100 });
+    assert.equal(context.getFootprint(app.shown).depth, 61);
+});

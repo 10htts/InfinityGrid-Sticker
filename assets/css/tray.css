@@ -2,7 +2,7 @@
 .tray { container: tray / inline-size; min-width: 0; scroll-margin-top: var(--topbar); }
 
 @media (min-width: 1000px) { .tray-jump { display: none; } }
-body:has(#labelsView[hidden]) .tray-jump { display: none; }
+body:has(#labels[hidden]) .tray-jump { display: none; }
 
 .tray-top {
     position: sticky;

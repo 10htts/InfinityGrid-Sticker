@@ -574,6 +574,7 @@ function _makerStatus() {
     if (saveFailed) return 'Not saved yet. Done tries again.';
     if (message) return message;
     if (!editingId) {
+        if (label.labelShape === 'plain') return describeFlatSize(label);
         const { width, height } = getLabelSize(label);
         return `${width} × ${height} mm`;
     }
@@ -658,20 +659,30 @@ function _makerSegmented(label, action, selected, choices) {
     return `<div class="segmented" role="group" aria-label="${label}">${_makerChoices(action, selected, choices)}</div>`;
 }
 
+// Only flat plates are sized by their outside edges. Keep the saved face
+// unchanged when opening older labels or switching mounting systems.
+function _makerSizeMargin(label) {
+    return label.labelShape === 'plain' ? PLATE.plainMargin : 0;
+}
+
 function _makerSizeHtml(label) {
     const sizes = Object.entries(CONFIG.baseSizes).map(([value, size]) => ({ value, html: size.short, name: size.label, title: size.hint }));
     const shape = CONFIG.labelShapes[label.labelShape].label;
     const toggle = (panel, text, title) => `
         <button type="button" class="btn maker-toggle" data-action="panel" data-value="${panel}" data-key="panel-${panel}"
             aria-expanded="${_makerView.openPanel === panel}" title="${title}"><span class="truncate">${escapeHtml(text)}</span>${uiIcon('forward')}</button>`;
-    const measure = (key, name) => `
-        <label class="maker-measure"><span>${name}</span><input type="number" inputmode="decimal" step="0.5" min="${CONFIG[key].min}" max="${CONFIG[key].max}"
-            data-field="${key}" data-key="${key}" value="${label[key] ?? CONFIG[key].fallback}"><span>mm</span>
-            <span class="hint">${CONFIG[key].min} to ${CONFIG[key].max}</span></label>`;
+    const measure = (key, name) => {
+        const { min, max, fallback } = CONFIG[key];
+        const margin = _makerSizeMargin(label);
+        return `
+            <label class="maker-measure"><span>${name}</span><input type="number" inputmode="decimal" step="0.5" min="${min + margin}" max="${max + margin}"
+                data-field="${key}" data-key="${key}" value="${(label[key] ?? fallback) + margin}"><span>mm</span>
+                <span class="hint">${min + margin} to ${max + margin}</span></label>`;
+    };
     const measures = label.size !== 'custom' ? '' : `
         <div class="maker-measures">
-            ${measure('customWidth', 'Width')}
-            ${label.labelShape === 'plain' ? measure('customHeight', 'Height') : '<p class="hint">With the flat plate you can set the height too.</p>'}
+            ${measure('customWidth', label.labelShape === 'plain' ? 'Outer width' : 'Width')}
+            ${label.labelShape === 'plain' ? measure('customHeight', 'Outer height') : '<p class="hint">With the flat plate you can set the height too.</p>'}
         </div>`;
     return `
         <div class="maker-size">
@@ -842,7 +853,7 @@ function _makerScrollTo(element) {
 /** Show the workbench, wherever the person is now. */
 function _makerReveal() {
     if (!_makerView) return;
-    if (document.getElementById('labelsView').hidden) {
+    if (document.getElementById('labels').hidden) {
         _maker.focusWhenShown = true;
         navigate('labels');
         return;
@@ -929,8 +940,9 @@ function _makerSetSize(changes, burst) {
 function _makerLimitSize({ dataset: { field }, valueAsNumber }) {
     if (!CONFIG[field]?.max || !Number.isFinite(valueAsNumber)) return;
     const { min, max } = CONFIG[field];
-    const value = Math.min(max, Math.max(min, valueAsNumber));
-    if (value !== valueAsNumber) _makerSetSize({ [field]: value }, field);
+    const face = valueAsNumber - _makerSizeMargin(_maker.label);
+    const value = Math.min(max, Math.max(min, face));
+    if (value !== face) _makerSetSize({ [field]: value }, field);
 }
 
 /** Point the choices at the compartment and icon that were pressed. */
@@ -1007,7 +1019,7 @@ function _makerInput({ target }) {
         const { base, content } = getPrintColors(_maker.label);
         _makerChange({ ..._maker.label, backgroundColor: base, contentColor: content, [field]: target.value.toUpperCase() }, field);
     } else if (field) {
-        const value = target.valueAsNumber;
+        const value = target.valueAsNumber - _makerSizeMargin(_maker.label);
         if (value >= CONFIG[field].min && value <= CONFIG[field].max) _makerSetSize({ [field]: value }, field);
     }
 }
@@ -1056,7 +1068,7 @@ function _makerFaceKey(event) {
 function _makerShortcut(event) {
     const { target } = event;
     const key = event.key.toLowerCase();
-    if (event.defaultPrevented || isComposingKey(event) || document.getElementById('labelsView').hidden || document.querySelector('dialog[open]')) return;
+    if (event.defaultPrevented || isComposingKey(event) || document.getElementById('labels').hidden || document.querySelector('dialog[open]')) return;
     if (target.closest?.('#tray')) return;
     if (key === 'escape' && _maker.editingId) {
         _makerDone();
@@ -1112,7 +1124,7 @@ function _makerMarkup() {
                     <button type="button" class="btn btn-ghost maker-quiet" data-action="download" data-part="download" aria-label="Download this label" title="Download this label">${uiIcon('download')}<span>Download</span></button>
                     <button type="button" class="btn btn-ghost maker-quiet" data-action="duplicate" data-part="duplicate" aria-label="Duplicate this label" title="Duplicate this label">${uiIcon('copy')}<span>Duplicate</span></button>
                     <button type="button" class="btn btn-primary" data-action="done" data-part="done">${uiIcon('check')}Done</button>
-                    <button type="button" class="btn btn-primary" data-action="add" data-part="add">${uiIcon('add')}<span>Add<span class="maker-roomy"> to labels</span></span></button>
+                    <button type="button" class="btn btn-primary" data-action="add" data-part="add" aria-label="Add to labels">${uiIcon('add')}<span>Add<span class="maker-roomy"> to labels</span></span></button>
                 </div>
             </div>
             <div class="maker-starters" data-part="starters" hidden>
@@ -1176,6 +1188,8 @@ function initMaker() {
     registerView('labels', {
         show() {
             if (_maker.focusWhenShown) _makerFocusText();
+            // A hidden section cannot receive native fragment focus until shown.
+            else if (location.hash === '#labels') document.getElementById('labels').focus({ preventScroll: true });
             _maker.focusWhenShown = false;
         },
         hide: _makerSave

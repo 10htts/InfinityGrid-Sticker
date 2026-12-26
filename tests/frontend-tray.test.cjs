@@ -209,3 +209,13 @@ test('a backup of unreadable data is the stored text itself', () => {
     assert.equal(file.text, '{broken');
     assert.match(file.fileName, /^infinitygrid-unreadable-data-\d{4}-\d\d-\d\d\.json$/);
 });
+
+test('list preview distinguishes copies from a literal suffix on the second line', () => {
+    const { context } = loadApp();
+    const tags = suffix => context.buildBulkTags(context.parseBulkText('M3x{6,8,10} | Socket head' + suffix), context.normalizeTag({}));
+    const pair = tags(' | x2');
+    assert.equal(context.describeBulkCount(pair), '3 designs · 6 labels to print');
+    assert.ok(pair.every(tag => tag.texts[1] === 'Socket head' && tag.copies === 2));
+    assert.equal(context.describeBulkCount(tags(' x2')), '3 labels');
+    assert.equal(tags(' x2')[0].texts[1], 'Socket head x2');
+});

@@ -392,3 +392,12 @@ test('empty and oversized labels are set aside, and the button says so', () => {
     assert.equal(context.describeDownload('plate', 1, 2), 'Download plate without those labels');
     assert.equal(context.describeDownload('png', 24, 0), 'Download 24 files');
 });
+
+test('3MF instructions cover multipart import and tool preview only for slicer files', () => {
+    const { context } = loadApp();
+    for (const output of ['plate', '3mf']) {
+        const message = context.describeNextStep(output, 2);
+        assert.match(message, /^Unzip .*PrusaSlicer.*keep parts together.*Base and Content.*Tool view/);
+    }
+    for (const output of ['png', 'svg', 'step']) assert.doesNotMatch(context.describeNextStep(output, 1), /PrusaSlicer/);
+});

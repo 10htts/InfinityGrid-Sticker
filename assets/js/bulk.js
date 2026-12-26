@@ -187,6 +187,11 @@ function addBulkLabels(tags) {
     return true;
 }
 
+function describeBulkCount(tags) {
+    const total = tags.reduce((sum, tag) => sum + (tag.copies || 1), 0);
+    return total === tags.length ? plural(total, 'label') : `${plural(tags.length, 'design')} · ${total} labels to print`;
+}
+
 function openBulkAdd() {
     const templates = state.tags.slice(0, 200);
     const dialog = openDialog({
@@ -198,7 +203,7 @@ function openBulkAdd() {
                     <div class="field">
                         <label for="bulkText">One label per line</label>
                         <textarea id="bulkText" rows="9" spellcheck="false" autofocus placeholder="M3x8 | Socket head&#10;M4x{10,12,16}&#10;Washers M5 | x3"></textarea>
-                        <p class="hint"><code>|</code> starts a second line, <code>{1..5}</code> makes one label per number and <code>x3</code> prints three. You can paste from a spreadsheet.</p>
+                        <p class="hint">Use <code>|</code> for a second line. For three copies, add <code>| x3</code> at the end, like <code>M3x8 | Socket head | x3</code>. <code>{1..5}</code> makes one label per number. You can paste from a spreadsheet.</p>
                     </div>
                     <div class="field">
                         <label for="bulkTemplate">Look like</label>
@@ -244,7 +249,7 @@ function openBulkAdd() {
         let failed = false;
         try {
             plan = read();
-            if (plan.tags.length) message = plural(plan.tags.length, 'label');
+            if (plan.tags.length) message = describeBulkCount(plan.tags);
         } catch (error) {
             plan = { rows: [], tags: [] };
             message = error.message;

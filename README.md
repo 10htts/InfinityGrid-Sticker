@@ -14,10 +14,14 @@ only hands out the page and keeps what people share, so it runs on a very small 
 - Four plates: InfinityGrid side tabs,
   [Cullenect](https://github.com/CullenJWebb/Cullenect-Labels),
   [Pred](https://www.printables.com/model/592545-gridfinity-bin-with-printable-label-by-pred-parame) style tabs with latch holes, and a plain flat plate.
+- For a custom flat plate, enter the outside dimensions at standard fit. The printable face
+  (also used for SVG and tape) is 1 mm smaller in each dimension. Existing labels keep their
+  physical size. For example, an older 40 × 12 mm face shows as a 41 × 13 mm plate.
 - Up to four compartments on one label, for divided bins.
 - **Screw labels**: the screw is drawn at its real size, metric or inch, many lengths at once.
 - **Add from a list**: one label per line, patterns such as `M3x{6,8,10} | Socket head`,
-  or columns pasted from a spreadsheet.
+  or columns pasted from a spreadsheet. Put copies in their own field, for example
+  `M3x{6,8,10} | Socket head | x2` makes three designs and prints six labels.
 
 **Icons**
 - Search the library by any word people use for a part, and add your own search words.
@@ -30,6 +34,10 @@ only hands out the page and keeps what people share, so it runs on a very small 
 - Print plates laid out on your bed with copies per label, or one file per label.
 - `3MF` with the colors already assigned, `STEP`, `SVG` outlines, and `PNG` for label printers.
 - A fit setting, and a small fit test to find the right one for your printer.
+
+In PrusaSlicer, choose a printer profile with the filaments you need. When asked, load each
+label as a single object with multiple parts. Assign different filaments to Base and Content.
+Slice with the letters facing up and check the top layer in Tool view before printing.
 
 Labels are saved in the browser. Backup files and device sync move them elsewhere.
 
@@ -176,6 +184,18 @@ python scripts/qualify_docker.py
 The last one builds the image, runs it the way Compose does, and checks that the app is shut in and
 that only the owner door can delete. See [docs/VALIDATION.md](docs/VALIDATION.md) for what was
 checked by hand.
+
+For optional browser regressions, run the local site on port 3000 and use a machine with
+Chrome and an emoji font installed. Set `PORT` if your local site uses another port.
+These tests use fresh browser profiles. Playwright is only needed for these checks.
+
+```sh
+npm install --prefix tmp/browser playwright-core@1.56.1
+export NODE_PATH="$PWD/tmp/browser/node_modules"
+node --test tests/browser-labels.cjs
+node tmp/browser/node_modules/playwright-core/cli.js install firefox
+BROWSER=firefox node --test tests/browser-labels.cjs
+```
 
 More: [CONTRIBUTING.md](CONTRIBUTING.md), [SUPPORT.md](SUPPORT.md), [CHANGELOG.md](CHANGELOG.md),
 [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md), [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

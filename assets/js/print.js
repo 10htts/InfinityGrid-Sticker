@@ -34,7 +34,7 @@ function describeNextStep(output, fileCount) {
     if (output === 'png') return `${unzip}Print from your label printer's app at actual size (100%).`;
     if (output === 'svg') return `${unzip}Open it in your laser or cutter software. It is drawn at real size.`;
     if (output === 'step') return `${unzip}Open it in your CAD program. The plate and the letters are separate bodies.`;
-    return `${unzip}Open it in your slicer and check the colours. Print it as it lies, letters facing up.`;
+    return `${unzip}Print with the letters facing up. In PrusaSlicer, choose Yes to keep parts together. Assign different filaments to Base and Content, then check the top layer in Tool view.`;
 }
 
 function describeExportError(error) {
@@ -294,7 +294,8 @@ function openPrintScreen(tags, { single = false } = {}) {
     }
 
     function renderChecks() {
-        const { ready, empty, tooBig } = sortPrintable(tags, choices());
+        const current = choices();
+        const { ready, empty, tooBig } = sortPrintable(tags, current);
         const leftOut = (list, reason) => (list.length
             ? `<div class="print-problem"><p>${reason}</p><ul>${list.map(tag => `<li>${escapeHtml(tag.name)}</li>`).join('')}</ul></div>` : '');
         const warnings = ready.map(tag => ({ tag, sentences: getPrintWarnings(tag) })).filter(entry => entry.sentences.length);
@@ -302,7 +303,9 @@ function openPrintScreen(tags, { single = false } = {}) {
             ? `<li class="meta">${escapeHtml(sentences.join(' '))}</li>`
             : `<li><button type="button" data-action="edit" data-value="${escapeHtml(tag.id)}" title="${escapeHtml(sentences.join(' '))}">
                     ${renderPreviewHtml(tag)}<span class="meta truncate">Edit ${escapeHtml(tag.name)}</span></button></li>`);
+        const flat = single && ready[0]?.labelShape === 'plain' && ['3mf', 'step'].includes(current.output);
         checks.innerHTML = `
+            ${flat ? `<p class="hint">Finished plate with this fit: ${describeFlatSize(ready[0], current.fit)}</p>` : ''}
             ${ready.length ? '' : '<p class="print-problem">There is nothing to download yet. Add text or an icon to a label, or choose a bigger bed.</p>'}
             ${leftOut(empty, 'Left out because they are empty:')}
             ${leftOut(tooBig, 'Left out because they are larger than this bed:')}
@@ -470,6 +473,7 @@ function openPrintScreen(tags, { single = false } = {}) {
     });
 
     render();
+    if (!primary.hidden) primary.focus({ preventScroll: true });
     return dialog;
 }
 

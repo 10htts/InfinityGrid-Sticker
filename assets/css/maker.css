@@ -234,8 +234,16 @@ input.maker-text[type="text"]:focus-visible { outline: 2px solid color-mix(in sr
     .maker-shape-picture { padding: 0.7rem 0.4rem; }
     .maker-layouts { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 
-    /* Four suggestions, or a message, need the room of these. */
-    [data-suggesting] :is(.maker-quiet, .maker-roomy), .maker-bar:has([data-message]) .maker-quiet { display: none; }
+    /* Keep Download in place during suggestions and after adding a label. */
+    .maker-bar [data-action="download"] { width: auto; padding-inline: 0.5rem; }
+    .maker-bar [data-action="download"] span { display: inline; }
+    .maker-bar [data-action="download"] .ui-icon { display: none; }
+    .maker-bar:has([data-action="download"]:not([hidden])) .maker-roomy { display: none; }
+    .maker-bar .btn { flex-shrink: 0; }
+    .maker-suggestions { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; }
+    .maker-says { min-width: 0; }
+    .maker-says .hint { overflow-wrap: anywhere; }
+    [data-suggesting] [data-action="duplicate"], .maker-bar:has([data-message]) [data-action="duplicate"] { display: none; }
 
     /* The keyboard is open: the label, the best icons and the button. */
     [data-tight] .maker-stage { min-height: 0; padding-top: 12px; }
