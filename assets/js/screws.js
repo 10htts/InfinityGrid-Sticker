@@ -460,6 +460,16 @@ function suggestScrew(text) {
     return { filename, label: describeGeneratedIcon(filename), texts: [_screwSizeText(spec), _screwHeads[head].short] };
 }
 
+/** A generated screw follows the typed size. Keep the chosen head if the other
+ *  line is a material, a personal note, or absent (including inch and wood sizes). */
+function updatedScrewFilename(filename, texts) {
+    const current = _screwFromFilename(filename);
+    if (!current) return filename;
+    const spec = parseScrewText(texts.join(' ')) || parseScrewText(`${texts[0]} screw`);
+    if (!spec) return filename;
+    return screwIconFilename({ ...spec, head: spec.head || current.head });
+}
+
 // ============================================
 // BUILDER: CHOICES
 // ============================================

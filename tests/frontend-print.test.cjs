@@ -322,6 +322,21 @@ test('filaments are counted, and icons can do without their own', () => {
     assert.equal(context.countFilaments([...tags, makeTag(context, { backgroundColor: '#123456' })], 'two'), 3);
 });
 
+test('an icon can cover all the ink, including on a label with hidden text', () => {
+    const { context, state } = loadApp();
+    const path = 'M10 10H90V90H10Z';
+    const icon = { filename: 'my_orange.svg', path, colors: [{ color: '#f77f00', path }] };
+    state.icons = [icon];
+    const label = context.normalizeTag({ icons: [icon], rightLayout: '0', texts: ['Hidden'] });
+    const palette = (tag, mode = 'all') => [...context.printPalette([tag], mode)];
+    assert.deepEqual(palette(label), ['#000000', '#F77F00']);
+    assert.deepEqual(palette(label, 'two'), ['#000000', '#FFFFFF']);
+    assert.deepEqual(palette({ ...label, rightLayout: '1' }), ['#000000', '#FFFFFF', '#F77F00']);
+    assert.deepEqual(palette({ ...label, sections: [makeTag(context)] }), ['#000000', '#FFFFFF', '#F77F00']);
+    state.icons = [{ ...icon, colors: [{ color: '#f77f00', path: 'M10 10H50V90H10Z' }] }];
+    assert.deepEqual(palette(label), ['#000000', '#FFFFFF', '#F77F00']);
+});
+
 test('errors say which label and what to do', () => {
     const { context } = loadApp();
     const tag = { name: 'M3' };
@@ -400,4 +415,79 @@ test('3MF instructions cover multipart import and tool preview only for slicer f
         assert.match(message, /^Unzip .*PrusaSlicer.*keep parts together.*Base and Content.*Tool view/);
     }
     for (const output of ['png', 'svg', 'step']) assert.doesNotMatch(context.describeNextStep(output, 1), /PrusaSlicer/);
+});
+
+test('a print draft is independent, and a picture export never commits an unrelated fit or bed change', () => {
+    const { context, storage } = loadApp();
+    context.loadSettings();
+    const draft = context.getPrintSettings();
+    Object.assign(draft, { fit: 0.2, bed: '120x140', style: 'raised', colours: 'two' });
+    assert.equal(context.getPrintSettings().fit, 0);
+    assert.equal(storage.size, 0);
+    context.rememberPrintChoices({ ...draft, output: 'png', tape: 'ptouch-9' });
+    assert.deepEqual(plain(context.getPrintSettings()), { output: 'png', tape: 'ptouch-9', fit: 0, bed: '256x256', style: 'flush', colours: 'all' });
+    context.rememberPrintChoices(draft);
+    assert.deepEqual(plain(context.getPrintSettings()), { ...plain(draft), tape: 'ptouch-9' });
+    assert.equal(storage.get('infinitygrid_custom_bed'), '120x140');
+});
+
+test('download size reports the whole base, nonstandard fit and mixed dimensions', () => {
+    const { context } = loadApp();
+    const tags = [makeTag(context), makeTag(context)];
+    const size = (output, fit) => context.describePrintSize(tags, { output, fit });
+    assert.equal(size('plate', 0.2), 'Fit +0.2 mm · 38 × 11.7 mm');
+    assert.equal(size('3mf', 0), '37.8 × 11.5 mm');
+    assert.equal(size('svg', 0), '');
+    tags.push(makeTag(context, { labelShape: 'cullenect' }));
+    assert.equal(size('step', -0.1), 'Fit -0.1 mm · 2 sizes');
+});
+
+test('preview cache keeps matched and full-colour artwork distinct across mode changes and invalidation', async () => {
+    const { context } = loadApp();
+    const tag = makeTag(context);
+    let index = 0;
+    context.drawPreview = async (item, match) => (match ? 'matched' : 'full') + ++index;
+    assert.equal(await context.getPreviewUrl(tag), 'full1');
+    assert.equal(await context.getPreviewUrl(tag, true), 'matched2');
+    assert.equal(await context.getPreviewUrl(tag), 'full1');
+    context.forgetPreviews([tag]);
+    assert.equal(await context.getPreviewUrl(tag, true), 'matched3');
+    assert.equal(await context.getPreviewUrl(tag), 'full4');
+});
+
+test('late previews cannot replace a newer icon or the selected colour mode', async () => {
+    const { context } = loadApp();
+    const tag = makeTag(context);
+    const img = { dataset: { preview: tag.id } };
+    const root = { querySelectorAll: () => [img] };
+    let finish;
+    context.drawPreview = () => new Promise(resolve => { finish = resolve; });
+    context.hydratePreviews(root, [tag]);
+    const pending = context.getPreviewUrl(tag);
+    context.forgetPreviews([tag]);
+    context.drawPreview = async (_, match) => match ? 'matched' : 'edited';
+    await context.getPreviewUrl(tag);
+    await context.getPreviewUrl(tag, true);
+    context.hydratePreviews(root, [tag], true);
+    finish('outdated');
+    await pending;
+    assert.equal(img.src, 'matched');
+    assert.equal(await context.getPreviewUrl(tag), 'edited');
+});
+
+test('cancelling while files are being zipped stops the download', async () => {
+    let release;
+    const zipped = new Promise(resolve => { release = resolve; });
+    const { context } = loadApp({ globals: { JSZip: class {
+        file() {}
+        generateAsync() { return zipped; }
+    } } });
+    const abort = new AbortController();
+    let downloads = 0;
+    context.triggerBlobDownload = () => downloads++;
+    const pending = context.downloadExportFiles([{}, {}], 'plate', abort.signal);
+    abort.abort();
+    release(new Blob());
+    await assert.rejects(pending, { name: 'AbortError' });
+    assert.equal(downloads, 0);
 });

@@ -114,7 +114,9 @@ body:has(#labels[hidden]) .tray-jump { display: none; }
 
 /* ---------- Add from a list ---------- */
 .tray-bulk-columns { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 1.4rem; align-items: start; }
-.tray-bulk textarea { line-height: 1.6; }
+.tray-bulk textarea { line-height: 1.6; tab-size: 10; }
+.tray-bulk [data-part="heading"] { display: block; overflow-wrap: anywhere; }
+.tray-bulk [data-part="status"] { margin-right: auto; align-self: center; }
 .tray-bulk-preview { display: grid; gap: 0.5rem; min-width: 0; }
 .tray-bulk-preview ul { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 200px), 1fr)); gap: 0.6rem; margin: 0; padding: 2px; }
 .tray-bulk-preview li { display: grid; align-content: start; justify-items: center; gap: 0.3rem; min-width: 0; }
@@ -128,6 +130,9 @@ body:has(#labels[hidden]) .tray-jump { display: none; }
 
 @media (max-width: 720px) {
     .tray-bulk-columns { grid-template-columns: minmax(0, 1fr); }
+    .tray-bulk textarea { height: 8rem; }
+    .tray-bulk [data-part="status"] { flex-basis: 100%; text-align: center; }
+    .tray-bulk .dialog-footer .btn { padding-inline: 0.7rem; }
 }
 
 /* ---------- Import ---------- */

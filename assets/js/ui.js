@@ -138,8 +138,8 @@ function onAction(root, handlers, eventName = 'click') {
 // ============================================
 let _noticeTimer = null;
 
-/** A short message at the bottom of the screen. action: { label, run } */
-function showNotice(message, tone = 'info', action = null) {
+/** A short message with optional { label, run } actions. */
+function showNotice(message, tone = 'info', action = null, otherAction = null) {
     let notice = document.getElementById('appNotice');
     if (!notice) {
         notice = document.createElement('div');
@@ -155,12 +155,12 @@ function showNotice(message, tone = 'info', action = null) {
     const text = document.createElement('span');
     text.textContent = message;
     notice.replaceChildren(text);
-    if (action) {
+    for (const choice of [action, otherAction].filter(Boolean)) {
         const button = document.createElement('button');
         button.type = 'button';
         button.className = 'btn btn-sm';
-        button.textContent = action.label;
-        button.onclick = () => { notice.hidden = true; action.run(); };
+        button.textContent = choice.label;
+        button.onclick = () => { notice.hidden = true; choice.run(); };
         notice.append(button);
     }
     const dismiss = document.createElement('button');

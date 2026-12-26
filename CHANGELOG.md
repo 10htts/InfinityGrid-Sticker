@@ -50,6 +50,13 @@ The format is based on Keep a Changelog and this project follows Semantic Versio
   - `.gitattributes`
 
 ### Changed
+- The list preview recognizes spreadsheet headings, flags matching designs and offers to
+  increase their copy counts. A backup shortcut appears when a batch brings the collection
+  to ten or more designs.
+- The print dialog shows the finished size, selected colors and thin details at actual
+  label scale. Icons can be enlarged just for the current print.
+- A search with no matches can name a new icon. Saving it reveals the drawing and offers
+  to put it on a label.
 - Label shapes are traced as smooth outlines instead of hundreds of small
   rectangles. Curves print smoother and exports take seconds.
 - 3MF and STEP files are built in the visitor's browser. The server no longer needs any CAD software,
@@ -63,6 +70,12 @@ The format is based on Keep a Changelog and this project follows Semantic Versio
 - The page no longer allows inline scripts (Content-Security-Policy).
 
 ### Fixed
+- Owners can review and approve sets containing single-color personal icons.
+- Cancelling print settings no longer alters future downloads. Generated screws follow
+  valid size changes, and print previews match the chosen icon colors.
+- A second quick tap no longer duplicates a shared set. Renaming an icon or changing its
+  group clears unaccepted word suggestions.
+- Saved-label status stays readable on narrow screens. The labels tray is a named region.
 - 3MF export failed or produced duplicate resource IDs with current Build123d versions.
 - After an update, a browser behind Cloudflare could mix old and new scripts for up to 4 hours. The
   page now asks for every script and style by version.

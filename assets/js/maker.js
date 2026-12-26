@@ -110,11 +110,6 @@ function _makerSignature(label) {
     return JSON.stringify(content);
 }
 
-function _makerWithCell(label, section, changes) {
-    if (!section) return { ...label, ...changes };
-    return { ...label, sections: label.sections.map((cell, index) => index === section - 1 ? { ...cell, ...changes } : cell) };
-}
-
 /** Another layout with the same content. What does not fit is kept, not shown. */
 function _makerWithLayout(cell, leftLayout, rightLayout) {
     // With room for one, show the one that is filled in.
@@ -202,7 +197,7 @@ function _makerChange(label, burst = '') {
 }
 
 function _makerChangeCell(changes, burst) {
-    _makerChange(_makerWithCell(_maker.label, _makerSection(), changes), burst);
+    _makerChange(withLabelCell(_maker.label, _makerSection(), changes), burst);
 }
 
 function _makerSet(label, burst = '') {
@@ -400,6 +395,7 @@ function _makerPickIcon(filename) {
 
 function _makerFollowStore(kind) {
     if (kind === 'icons') _makerRender();
+    if (kind === 'settings' && _makerView) _makerRenderNote();
     if (kind !== 'tags') return;
     const saved = _makerFindSaved(_maker.editingId);
     if (_maker.editingId && !saved) {
@@ -465,12 +461,16 @@ function _makerIconHtml(slot, cell, cellName) {
         <span class="maker-slot" style="${_makerBox({ x: slot.x - zone.x, y: slot.y - zone.y, w: slot.w, h: slot.h })}">${icon ? '' : uiIcon('add')}</span></button>`;
 }
 
+function _makerCellName(cells, slot) {
+    return cells.length > 1 ? `, compartment ${slot.section + 1}` : '';
+}
+
 function _makerFaceHtml(label) {
     const cells = getCells(label);
     const slots = layoutLabel(label);
     const lastText = slots.findLast(slot => slot.type === 'text');
     const controls = slots.map(slot => {
-        const cellName = cells.length > 1 ? `, compartment ${slot.section + 1}` : '';
+        const cellName = _makerCellName(cells, slot);
         return slot.type === 'text' ? _makerTextHtml(slot, cells[slot.section], slot === lastText, cellName) : _makerIconHtml(slot, cells[slot.section], cellName);
     });
     return controls.join('') + (cells.length > 1 ? '<span class="maker-slot maker-mark"></span>' : '');
@@ -516,11 +516,23 @@ async function _makerDrawFace(label) {
 
 function _makerFitTexts() {
     const cells = getCells(_maker.label);
+    const drawn = getCells(_makerView.drawnLabel);
+    // A resized screw changes all the hit areas beside it. Keep the actual
+    // input nodes so typing, the caret and the browser's Undo are uninterrupted.
+    const redraw = cells.some((cell, index) => cell.icons !== drawn[index].icons);
     for (const slot of layoutLabel(_maker.label)) {
-        if (slot.type !== 'text') continue;
         const cell = cells[slot.section];
-        const input = _makerView.plate.querySelector(`[data-key="text-${slot.section}-${slot.index}"]`);
-        input.setAttribute('style', _makerTextStyle(slot, cell.texts[slot.index] || _makerPlaceholder(slot), cell.textAlign));
+        if (slot.type === 'text') {
+            const input = _makerView.plate.querySelector(`[data-key="text-${slot.section}-${slot.index}"]`);
+            input.setAttribute('style', _makerTextStyle(slot, cell.texts[slot.index] || _makerPlaceholder(slot), cell.textAlign));
+        } else if (redraw) {
+            const button = _makerView.plate.querySelector(`[data-key="icon-${slot.section}-${slot.index}"]`);
+            button.outerHTML = _makerIconHtml(slot, cell, _makerCellName(cells, slot));
+        }
+    }
+    if (redraw) {
+        _makerDrawFace(_maker.label);
+        _makerMarkCurrent();
     }
 }
 
@@ -539,12 +551,13 @@ function _makerMarkCurrent() {
 
 // ---------- Around the stage ----------
 
-function _makerIsRealSize(label) {
-    const cells = getCells(label);
-    return layoutLabel(label).some(slot => {
-        const natural = slot.type === 'icon' && getIconNaturalSize(cells[slot.section].icons[slot.index]?.filename);
-        return natural && slot.w >= natural.width * 0.97;
-    });
+function _makerScrewNote(cell) {
+    const filename = cell.icons[0]?.filename;
+    const size = _makerIconCount(cell) && getIconNaturalSize(filename);
+    if (!size) return '';
+    const slot = layoutLabel(_maker.label).find(item => item.type === 'icon' && item.section === _makerSection());
+    const scale = slot.w >= size.width * 0.97 ? 'Real size' : 'Scaled to fit';
+    return `<p>${escapeHtml(describeGeneratedIcon(filename))} · ${scale}</p>`;
 }
 
 /** Under the label: a print warning and an offer to draw a screw, or a remark. */
@@ -552,12 +565,17 @@ function _makerRenderNote() {
     const cell = _makerCell();
     const screw = suggestScrew(_makerText());
     const offer = screw && !cell.icons.some(icon => icon?.filename === screw.filename) ? screw : null;
-    const [warning] = getPrintWarnings(_makerShown(_maker.label));
+    const shown = _makerShown(_maker.label);
+    const risk = getNozzleWarning(shown, state.settings.colours, _makerRenderNote);
+    const warning = risk?.message || getPrintWarnings(shown)[0];
     let html = '';
     // Beside the offer there is only room for the warning itself, not its advice.
     if (warning) html = `<p class="maker-warning">${escapeHtml(offer ? warning.replace(/\. .*/, '.') : warning)}</p>`;
-    if (offer) html += `<button type="button" class="maker-offer" data-action="screw"><img src="${escapeHtml(buildIconUrl(offer.filename))}" alt=""><span>Draw this ${escapeHtml(offer.label)}</span></button>`;
-    if (!html && _makerIsRealSize(_maker.label)) html = '<p>Screw in real size</p>';
+    if (risk?.canEnlarge) html += `<button type="button" class="btn btn-sm" data-action="enlarge" data-section="${risk.section}">Enlarge icon</button>`;
+    if (offer) html += `<button type="button" class="maker-offer" data-action="screw">
+        <img src="${escapeHtml(buildIconUrl(offer.filename))}" alt="">
+        <span><span>Draw this ${escapeHtml(offer.label)}</span><br><small>Second line “${escapeHtml(offer.texts[1])}”</small></span></button>`;
+    if (!html) html = _makerScrewNote(cell);
     _makerView.offer = offer;
     if (html !== _makerView.noteHtml) _makerView.note.innerHTML = html;
     _makerView.noteHtml = html;
@@ -968,6 +986,7 @@ const _makerActions = {
     icon: button => { _makerChooseSlot(button); _makerShowIconPanel(); },
     suggestion: button => _makerPickIcon(button.dataset.value),
     screw: _makerAcceptScrew,
+    enlarge: button => _makerChange(withLabelCell(_maker.label, Number(button.dataset.section), { iconSize: 100 })),
     startScrew: () => openScrewBuilder(),
     startList: () => openBulkAdd(),
     startText: () => {
@@ -1001,10 +1020,21 @@ const _makerActions = {
 };
 
 function _makerTypeText({ dataset: { section, index, key }, value }) {
-    const { texts } = getCells(_maker.label)[section];
-    _makerChange(_makerWithCell(_maker.label, Number(section), {
-        texts: texts.map((text, each) => each === Number(index) ? value : text)
-    }), key);
+    const cell = getCells(_maker.label)[section];
+    const texts = cell.texts.map((text, each) => each === Number(index) ? value : text);
+    const changes = { texts };
+    if (_makerIconCount(cell) && isGeneratedIcon(cell.icons[0]?.filename)) {
+        // Start from the same screw for the entire edit. An unfinished size
+        // must not leave behind a valid intermediate size such as M4×2.
+        const start = key === _maker.burst ? _maker.undo.at(-1) : null;
+        const before = start ? getCells(start)[section] || cell : cell;
+        const original = before.icons[0]?.filename;
+        const filename = updatedScrewFilename(original, texts.slice(0, _makerTextCount(cell)));
+        if (filename !== cell.icons[0].filename) {
+            changes.icons = filename === original ? before.icons : _makerWithIcon(cell, 0, filename).icons;
+        }
+    }
+    _makerChange(withLabelCell(_maker.label, Number(section), changes), key);
 }
 
 /** Typing on the label, and dragging or typing in the choices. */

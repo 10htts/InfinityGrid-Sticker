@@ -34,11 +34,11 @@ async function suggesting({ words = true, answer = () => json({ words: ['bolt', 
         }
     } });
     await app.context.loadCommunity();
-    const form = { name, have: [...have] };
+    const form = { name, group: 'Parts', have: [...have] };
     const container = fakeContainer();
     app.context.attachWordSuggestions(container, {
         getName: () => form.name,
-        getGroup: () => 'Parts',
+        getGroup: () => form.group,
         getWords: () => form.have,
         addWord: word => { if (form.have.length < 3) form.have.push(word); }
     });
@@ -99,6 +99,31 @@ test('a full list keeps the chip and says so', async () => {
     app.press(0);
     assert.match(app.chips.innerHTML, /Add bolt/);
     assert.match(app.status.textContent, /Remove one first/);
+});
+
+test('a new name or group invalidates suggested words without losing accepted words or asking again', async () => {
+    for (const key of ['name', 'group']) {
+        const app = await suggesting();
+        await app.press('ask');
+        app.press(0);
+        assert.match(app.chips.innerHTML, /Add washer/);
+        app.form[key] = 'Switches';
+        app.container.listeners.change();
+        assert.equal(app.chips.hidden, true);
+        app.press('all');
+        assert.deepEqual(app.form.have, ['bolt']);
+        assert.equal(app.asked.length, 1);
+    }
+});
+
+test('switching groups while waiting also discards a late answer', async () => {
+    const app = await suggesting();
+    const pending = app.press('ask');
+    app.form.group = 'Other parts';
+    app.container.listeners.change();
+    await pending;
+    assert.equal(app.chips.innerHTML, '');
+    assert.equal(app.button.disabled, false);
 });
 
 test('what the server sends is escaped', async () => {

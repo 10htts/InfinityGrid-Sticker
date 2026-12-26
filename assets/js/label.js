@@ -74,6 +74,11 @@ function getCells(tag) {
     return [tag, ...(tag.sections || [])];
 }
 
+function withLabelCell(label, section, changes) {
+    if (!section) return { ...label, ...changes };
+    return { ...label, sections: label.sections.map((cell, index) => index === section - 1 ? { ...cell, ...changes } : cell) };
+}
+
 const ICON_FILENAME = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,150}\.svg$/i;
 
 /** The content of one compartment: layout, icons, text and their sizes. */
@@ -212,6 +217,39 @@ function getLabelIconColors(tag) {
     return [...new Set(filenames.flatMap(getIconColors))];
 }
 
+// Like traceLabel, subtract the painted areas from the silhouette. Only icon-only
+// labels need this check. Cache the answer with the drawing, never the pixels.
+const _unpaintedInk = new WeakMap();
+function iconUsesTextColor(icon) {
+    if (!icon) return false;
+    const drawing = getLoadedDrawing(icon.filename);
+    if (!drawing?.colors?.length) return true;
+    if (drawing.colors.some(area => area.path === drawing.path)) return false;
+    if (typeof Path2D !== 'function') return true;
+    if (!_unpaintedInk.has(drawing)) {
+        const canvas = document.createElement('canvas');
+        canvas.width = canvas.height = 256;
+        const ctx = canvas.getContext('2d');
+        ctx.scale(canvas.width / 100, canvas.height / 100);
+        ctx.fill(new Path2D(drawing.path), 'evenodd');
+        ctx.globalCompositeOperation = 'destination-out';
+        for (const area of drawing.colors) ctx.fill(new Path2D(area.path), 'evenodd');
+        const { data } = ctx.getImageData(0, 0, canvas.width, canvas.height);
+        _unpaintedInk.set(drawing, data.some((value, i) => i % 4 === 3 && value > 127));
+    }
+    return _unpaintedInk.get(drawing);
+}
+
+function getLabelInkColors(tag, colours = 'all') {
+    const { content } = getPrintColors(tag);
+    if (colours === 'two') return [content];
+    const colors = getLabelIconColors(tag);
+    const usesText = !colors.length || getCells(tag).some(cell =>
+        cell.texts.slice(0, CONFIG.rightLayouts[cell.rightLayout].textCount).some(text => text.trim()) ||
+        cell.icons.slice(0, CONFIG.leftLayouts[cell.leftLayout].iconCount).some(iconUsesTextColor));
+    return usesText ? [content, ...colors] : colors;
+}
+
 /** Whether one #rrggbb colour can hardly be told from another. */
 function isAlmostSame(one, other) {
     const light = hex => [1, 3, 5].reduce((sum, at, i) => {
@@ -224,8 +262,8 @@ function isAlmostSame(one, other) {
 
 /** True when text or a part of an icon can hardly be told from the background. */
 function isHardToSee(tag) {
-    const { base, content } = getPrintColors(tag);
-    return [content, ...getLabelIconColors(tag)].some(color => isAlmostSame(base, color));
+    const { base } = getPrintColors(tag);
+    return getLabelInkColors(tag).some(color => isAlmostSame(base, color));
 }
 
 /** The same label with the colours it is printed in, for previews. */
@@ -564,10 +602,10 @@ const MIN_ICON_HEIGHT = 3.5;
 const CAP_HEIGHT_RATIO = 0.72; // of the font size
 
 /** Plain sentences about what will not print well; empty when all is fine. */
-function getPrintWarnings(tag) {
+function getPrintWarnings(tag, colours = state.settings.colours) {
     const cells = getCells(tag);
     const { base } = getPrintColors(tag);
-    const hidden = state.settings.colours !== 'two' && getLabelIconColors(tag).some(color => isAlmostSame(base, color));
+    const hidden = colours !== 'two' && getLabelIconColors(tag).some(color => isAlmostSame(base, color));
     let text = false, icon = false;
     for (const slot of layoutLabel(tag)) {
         const cell = cells[slot.section];
@@ -590,7 +628,7 @@ function getPrintWarnings(tag) {
 /** The label face as SVG. `forceBlack` gives all ink black on white, for printing, and
  *  fails when an icon is missing; other pictures then show a crossed box.
  *  `skipText` leaves the text out, for the workbench's live text fields. */
-async function generateSVGString(tag, forceBlack = false, { skipText = false } = {}) {
+async function generateSVGString(tag, forceBlack = false, { skipText = false, matchIcons = false } = {}) {
     await ensureTextFontLoaded();
     const fontCSS = skipText ? '' : await getEmbeddedFontCSS();
     const { width, height } = getLabelSize(tag);
@@ -606,7 +644,7 @@ async function generateSVGString(tag, forceBlack = false, { skipText = false } =
         const cell = cells[slot.section];
         if (slot.type === 'icon') {
             const icon = cell.icons[slot.index];
-            if (icon) content += await createIconSVGElement(icon, slot, contentColor, { forceBlack });
+            if (icon) content += await createIconSVGElement(icon, slot, contentColor, { forceBlack, matchIcons });
         } else if (!skipText) {
             const text = cell.texts[slot.index] || '';
             if (!text) continue;
@@ -656,10 +694,10 @@ function placeIcon({ x, y, w, h }, viewBox, content) {
     return `<svg x="${x}" y="${y}" width="${w}" height="${h}" viewBox="${viewBox || `0 0 ${w} ${h}`}" overflow="hidden">${content}</svg>\n`;
 }
 
-async function createIconSVGElement(icon, slot, color, { forceBlack = false } = {}) {
+async function createIconSVGElement(icon, slot, color, { forceBlack = false, matchIcons = false } = {}) {
     let drawing;
     try {
-        drawing = await readIconDrawing(icon.filename, { cutOut: !forceBlack });
+        drawing = await readIconDrawing(icon.filename, { cutOut: !forceBlack && !matchIcons });
     } catch (error) {
         console.error('Error loading an icon:', error);
         if (forceBlack) throw new Error(`The icon “${getIconDisplayName(icon)}” could not be loaded. Choose another icon, or try again.`);
@@ -675,7 +713,7 @@ async function createIconSVGElement(icon, slot, color, { forceBlack = false } = 
         .replace(/url\(#([^)]*)\)/g, `url(#${uid}_$1)`)
         .replace(/href="#([^"]*)"/g, `href="#${uid}_$1"`));
     if (forceBlack) return ink;
-    const areas = drawing.areas.map(area => `<path fill="${area.color}" fill-rule="evenodd" d="${area.path}"/>`).join('');
+    const areas = matchIcons ? '' : drawing.areas.map(area => `<path fill="${area.color}" fill-rule="evenodd" d="${area.path}"/>`).join('');
     const colored = areas && placeIcon(slot, drawing.viewBox, areas);
     if (color === 'black') return ink + colored;
     // Icons are drawn black on white or transparent. Turn darkness

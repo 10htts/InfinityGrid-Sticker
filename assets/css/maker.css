@@ -4,6 +4,8 @@
 
 @media (min-width: 1000px) {
     .workbench { grid-template-columns: minmax(0, 62fr) minmax(0, 38fr); align-items: start; }
+    /* The tray already offers Add from a list beside the workbench. */
+    .maker-starters [data-action="startList"] { display: none; }
 
     .workbench > .tray {
         --tray-stick: 0;
@@ -228,6 +230,8 @@ input.maker-text[type="text"]:focus-visible { outline: 2px solid color-mix(in sr
     .maker-size > .field-label { display: none; }
     .maker-size .segmented { flex-basis: 100%; }
     .maker-size .segmented button { min-height: 44px; }
+    .maker-toggle { padding-inline: 0.6rem; }
+    .maker-toggle[data-value="style"] { flex-shrink: 0; }
     .maker-panel .segmented button, .maker-panel .stepper button { min-height: 44px; }
     .maker-panel .stepper button { width: 44px; }
     .maker-shapes { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -243,6 +247,9 @@ input.maker-text[type="text"]:focus-visible { outline: 2px solid color-mix(in sr
     .maker-suggestions { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; }
     .maker-says { min-width: 0; }
     .maker-says .hint { overflow-wrap: anywhere; }
+    [data-editing] .maker-bar { flex-wrap: wrap; justify-content: flex-end; }
+    [data-editing] .maker-says { flex-basis: 100%; grid-template-columns: minmax(0, 1fr) auto; align-items: baseline; gap: 0.5rem; }
+    [data-editing] .maker-says:has([data-message]) { grid-template-columns: 1fr; }
     [data-suggesting] [data-action="duplicate"], .maker-bar:has([data-message]) [data-action="duplicate"] { display: none; }
 
     /* The keyboard is open: the label, the best icons and the button. */

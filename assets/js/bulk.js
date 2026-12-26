@@ -37,7 +37,8 @@ let _bulkDraft = '';
 
 /**
  * Lines of cells, split at "|" or tabs. Spreadsheets quote a cell that holds a
- * line break or a tab; its lines become cells of their own.
+ * line break or a tab. Keep each quoted cell together until the quantity
+ * column has been identified.
  */
 function splitBulkCells(text) {
     const source = String(text || '').replace(/\r\n?/g, '\n');
@@ -46,39 +47,62 @@ function splitBulkCells(text) {
     const lines = [[]];
     while (cell.lastIndex < source.length) {
         const [, raw, separator] = cell.exec(source);
-        let parts = [raw];
+        let value = raw;
         if (/^"[\s\S]*"$/.test(raw) && (spreadsheet || raw.includes('\n') || raw.slice(1, -1).includes('""'))) {
-            parts = raw.slice(1, -1).replace(/""/g, '"').split('\n').map(part => part.replace(/\t/g, ' '));
+            value = raw.slice(1, -1).replace(/""/g, '"').replace(/\t/g, ' ');
         }
-        lines.at(-1).push(...parts);
+        lines.at(-1).push(value);
         if (separator === '\n') lines.push([]);
     }
     return lines;
 }
 
-/** Take "x12", or a number in a spreadsheet's third column, off the end of a row. */
-function takeBulkCopies(cells, spreadsheet) {
-    const filled = cells.findLastIndex(Boolean);
-    if (filled < 1) return 1;
-    const match = cells[filled].match(/^[x×]\s*(\d+)$/i) || (spreadsheet && filled >= 2 && cells[filled].match(/^(\d+)$/));
-    if (!match) return 1;
+const BULK_QUANTITY_HEADER = /^(qty\.?|quantity|count|copies)$/i;
+
+/** A named quantity can be anywhere. Only guess from the last cell of a headerless row. */
+function takeBulkCopies(cells, spreadsheet, column = null) {
+    const named = column !== null;
+    const index = named ? column : cells.findLastIndex(Boolean);
+    if (index < 0 || (!named && index === 0)) return 1;
+    const value = cells[index] || '';
+    const match = value.match(/^[x×]\s*(\d+)$/i) || ((named || (spreadsheet && index >= 2)) && value.match(/^(\d+)$/));
+    if (!match && !named) return 1;
+    cells.splice(index, 1);
+    if (!value) return 1;
+    if (!match) throw new Error('Use a whole number in the quantity column.');
     const copies = Number(match[1]);
     if (copies < 1 || copies > CONFIG.maxCopies) throw new Error(`Copies go from 1 to ${CONFIG.maxCopies}, not ${match[1].slice(0, 12)}.`);
-    cells.splice(filled);
     return copies;
 }
 
+/** Require several familiar column names before suggesting a header. */
+function bulkHeader(text) {
+    if (!text.includes('\t')) return null;
+    const rows = splitBulkCells(text).filter(row => row.some(cell => cell.trim()));
+    if (rows.length < 2) return null;
+    const first = rows[0].map(cell => cell.trim()).filter(Boolean);
+    const heading = /^(part( number| name| no\.?)?|sku|name|size|label|text|line [12]|description|type)$/i;
+    return { text: first.join(' · '), likely: first.length >= 2 && first.every(cell => heading.test(cell) || BULK_QUANTITY_HEADER.test(cell)) };
+}
+
 /** One label per line as [first line, second line], with `.copies` when above 1. */
-function parseBulkText(text) {
+function parseBulkText(text, skipHeader = false) {
     const rows = [];
     const spreadsheet = text.includes('\t');
+    let quantityColumn = null;
     for (const cells of splitBulkCells(text)) {
-        const line = cells.join('\t');
-        if (!line.trim()) continue;
+        if (!cells.some(cell => cell.trim())) continue;
+        if (skipHeader) {
+            quantityColumn = cells.findIndex(cell => BULK_QUANTITY_HEADER.test(cell.trim()));
+            skipHeader = false;
+            continue;
+        }
+        // Without headings, preserve the old rule that each quoted line is its own cell.
+        const line = quantityColumn === null ? cells.join('\t').replace(/\n/g, '\t') : cells.join('\t');
         for (const expanded of expandPattern(line)) {
             const parts = expanded.split('\t').map(part => part.trim());
-            const copies = takeBulkCopies(parts, spreadsheet);
-            const [first = '', ...rest] = parts;
+            const copies = takeBulkCopies(parts, spreadsheet, quantityColumn);
+            const [first = '', ...rest] = parts.flatMap(part => part.split('\n').map(line => line.trim()));
             const row = [first, rest.filter(Boolean).join(' ')];
             if (!row[0] && !row[1]) continue;
             if (row.some(part => part.length > 500)) throw new Error('Each text line can hold at most 500 characters.');
@@ -165,8 +189,8 @@ function buildBulkTags(rows, template, { icons = [], keepIcons = true } = {}) {
 // ---------- Dialog ----------
 
 /** Everything the dialog needs to draw and add: rows, their labels and icons. */
-function planBulkLabels(text, { template = null, pickIcons = true, cleared = new Set() } = {}) {
-    const rows = parseBulkText(text);
+function planBulkLabels(text, { template = null, pickIcons = true, cleared = new Set(), skipHeader = false } = {}) {
+    const rows = parseBulkText(text, skipHeader);
     const picked = rows.map(row => (pickIcons ? pickBulkIcon(row) : null));
     const icons = rows.map((row, index) => {
         if (cleared.has(row.join('\t'))) return null;
@@ -178,12 +202,57 @@ function planBulkLabels(text, { template = null, pickIcons = true, cleared = new
     return { rows, tags };
 }
 
+/** Compare designs, including dimensions and compartments, independently of names and copy counts. */
+function bulkDesignKey(tag) {
+    return JSON.stringify([tag.size, tag.labelShape, tag.customWidth, tag.customHeight, getPrintColors(tag),
+        getCells(tag).map(cell => [cell.leftLayout, cell.rightLayout, cell.textAlign, cell.iconSize, cell.textSize,
+            cell.icons.map(icon => icon?.filename), cell.texts])]);
+}
+
+/** Plan increases without touching saved objects. Overflow goes in a new row, never truncated. */
+function bulkAdditions(tags, merge = false) {
+    const known = new Map();
+    const added = [], changes = new Map();
+    let matches = 0;
+    for (const tag of state.tags) {
+        const key = bulkDesignKey(tag);
+        if (!known.has(key)) known.set(key, tag);
+    }
+    for (const tag of tags) {
+        const key = bulkDesignKey(tag);
+        const previous = known.get(key);
+        let count = tag.copies || 1;
+        if (previous) {
+            matches++;
+            if (merge) {
+                const before = previous.copies || 1;
+                const increase = Math.min(count, CONFIG.maxCopies - before);
+                if (increase) {
+                    const next = trayWithCopies(previous, before + increase);
+                    changes.set(previous.id, next);
+                    known.set(key, next);
+                    count -= increase;
+                }
+            }
+        }
+        if (count) {
+            const row = count === (tag.copies || 1) ? tag : trayWithCopies(tag, count);
+            added.push(row);
+            known.set(key, row);
+        }
+    }
+    const resolve = tag => changes.get(tag.id) || tag;
+    return { matches, added: added.map(resolve), existing: state.tags.map(resolve) };
+}
+
 /** Add planned labels at the top, in list order, with undo. */
-function addBulkLabels(tags) {
+function addBulkLabels(tags, merge = false) {
     if (!tags.length) return false;
-    const added = tags.map(tag => ({ ...cloneTag(tag), id: generateId() }));
-    if (!commitTags([...added, ...state.tags])) return false;
-    offerUndo(`Added ${plural(added.length, 'label')}.`);
+    const { added, existing } = bulkAdditions(tags, merge);
+    const fresh = added.map(tag => ({ ...cloneTag(tag), id: generateId() }));
+    if (!commitTags([...fresh, ...existing])) return false;
+    const copies = tags.reduce((sum, tag) => sum + (tag.copies || 1), 0);
+    offerUndo(`Added ${plural(copies, 'label')}.`);
     return true;
 }
 
@@ -203,8 +272,13 @@ function openBulkAdd() {
                     <div class="field">
                         <label for="bulkText">One label per line</label>
                         <textarea id="bulkText" rows="9" spellcheck="false" autofocus placeholder="M3x8 | Socket head&#10;M4x{10,12,16}&#10;Washers M5 | x3"></textarea>
-                        <p class="hint">Use <code>|</code> for a second line. For three copies, add <code>| x3</code> at the end, like <code>M3x8 | Socket head | x3</code>. <code>{1..5}</code> makes one label per number. You can paste from a spreadsheet.</p>
                     </div>
+                    <label class="check" hidden><input type="checkbox" id="bulkHeader"> <span>First row contains headings <span class="hint" data-part="heading"></span></span></label>
+                    <div class="stack-s" data-part="matches" hidden>
+                        <p class="hint"></p>
+                        <label class="check"><input type="checkbox" id="bulkMerge"> Increase copies for matches</label>
+                    </div>
+                    <p class="hint" data-part="example">Use <code>|</code> for a second line and <code>| x3</code> for copies, like <code>M3x8 | Socket head | x3</code>. <code>{1..5}</code> makes one label per number. You can paste from a spreadsheet.</p>
                     <div class="field">
                         <label for="bulkTemplate">Look like</label>
                         <select id="bulkTemplate">
@@ -215,11 +289,11 @@ function openBulkAdd() {
                     <label class="check"><input type="checkbox" id="bulkPick" checked> Pick icons for me</label>
                 </div>
                 <div class="tray-bulk-preview">
-                    <p class="hint" data-part="status" role="status"></p>
                     <ul data-part="list"></ul>
                 </div>
             </div>`,
         footer: `
+            <p class="hint" data-part="status" role="status"></p>
             <button type="button" class="btn" data-dialog-close>Cancel</button>
             <button type="button" class="btn btn-primary" data-action="add" hidden></button>`
     });
@@ -227,6 +301,10 @@ function openBulkAdd() {
     const text = find('textarea');
     const select = find('select');
     const pick = find('#bulkPick');
+    const header = find('#bulkHeader');
+    const matches = find('[data-part="matches"]');
+    const merge = find('#bulkMerge');
+    let heading = null;
     const list = find('[data-part="list"]');
     const status = find('[data-part="status"]');
     const button = find('[data-action="add"]');
@@ -238,6 +316,7 @@ function openBulkAdd() {
     const read = () => planBulkLabels(text.value, {
         template: state.tags.find(tag => tag.id === select.value) || null,
         pickIcons: pick.checked,
+        skipHeader: header.checked,
         cleared
     });
 
@@ -248,6 +327,14 @@ function openBulkAdd() {
         let message = 'Your labels appear here as you type.';
         let failed = false;
         try {
+            const first = bulkHeader(text.value);
+            if (first?.text !== heading) {
+                heading = first?.text;
+                header.parentElement.hidden = !first;
+                find('[data-part="example"]').hidden = Boolean(first);
+                header.checked = Boolean(first?.likely);
+                find('[data-part="heading"]').textContent = first ? cutText(first.text, 80) : '';
+            }
             plan = read();
             if (plan.tags.length) message = describeBulkCount(plan.tags);
         } catch (error) {
@@ -255,10 +342,19 @@ function openBulkAdd() {
             message = error.message;
             failed = true;
         }
+        const addition = plan.tags.length ? bulkAdditions(plan.tags, merge.checked) : { matches: 0 };
+        matches.hidden = !addition.matches;
+        if (addition.matches) {
+            const total = [...addition.added, ...addition.existing].reduce((sum, tag) => sum + (tag.copies || 1), 0);
+            matches.querySelector('p').textContent = `${plural(addition.matches, 'row')} repeat${addition.matches === 1 ? 's' : ''} a design. Your collection will print ${plural(total, 'label')} in total.`;
+        } else merge.checked = false;
         status.textContent = message;
         status.classList.toggle('is-error', failed);
         button.hidden = !plan.tags.length;
-        button.textContent = `Add ${plural(plan.tags.length, 'label')}`;
+        button.disabled = false;
+        const what = addition.matches ? 'separate label' : 'label';
+        button.textContent = merge.checked ? (addition.added.length ? 'Add and increase copies' : 'Increase copies')
+            : `Add ${plural(plan.tags.length, what)}`;
 
         const shown = plan.tags.slice(0, BULK_PREVIEW_LABELS).map((tag, index) => {
             const signature = JSON.stringify({ ...tag, id: '', createdAt: 0 });
@@ -278,12 +374,16 @@ function openBulkAdd() {
 
     const later = () => {
         clearTimeout(timer);
+        _bulkDraft = text.value;
+        button.disabled = true;
         timer = setTimeout(update, 250);
     };
     text.value = _bulkDraft;
     text.addEventListener('input', later);
     select.addEventListener('change', update);
     pick.addEventListener('change', update);
+    header.addEventListener('change', update);
+    merge.addEventListener('change', update);
     onAction(dialog.element, {
         icon(element) {
             const key = plan.rows[element.dataset.index].join('\t');
@@ -291,9 +391,7 @@ function openBulkAdd() {
             update();
         },
         add() {
-            // Typing may be ahead of the preview.
-            if (timer) update();
-            if (!addBulkLabels(plan.tags)) return;
+            if (!addBulkLabels(plan.tags, merge.checked)) return;
             _bulkDraft = '';
             text.value = '';
             dialog.close();

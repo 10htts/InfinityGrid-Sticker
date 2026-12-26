@@ -396,11 +396,19 @@ function _labelHtml(tag, icons) {
         : renderPreviewHtml(tag);
 }
 
-function _drawLabels(root, tags, icons) {
+function _drawLabels(root, tags, icons, onPreviewError) {
     hydratePreviews(root, tags);
     for (const image of root.querySelectorAll('img[data-borrowed]')) {
         const tag = tags.find(item => item.id === image.dataset.borrowed);
-        if (tag) _whenVisible(image, async () => { image.src = svgToDataUrl(await _labelSvgWithIcons(tag, icons)); });
+        if (tag) _whenVisible(image, async () => {
+            try {
+                image.src = svgToDataUrl(await _labelSvgWithIcons(tag, icons));
+                if (onPreviewError) await image.decode();
+            } catch (error) {
+                if (!onPreviewError) throw error;
+                if (image.isConnected) onPreviewError();
+            }
+        });
     }
 }
 
@@ -823,6 +831,9 @@ function _openSetForm(tags) {
 // SHARED SETS
 // ============================================
 const _setDetails = new Map(); // id → Promise of a cleaned set with its content
+// Link a new local copy to its source for this visit only. Undo and deletion
+// then need no separate bookkeeping and nothing is added to saved labels.
+const _setCopies = new WeakMap();
 let _setsArgument = null;      // null while the screen is hidden
 let _openSet = null;           // what the buttons on a set's page act on
 const _setsFilter = { query: '', group: '' };
@@ -941,25 +952,53 @@ async function _renderSetDetail(root, id) {
         ? `<button type="button" class="btn" data-action="edit">${uiIcon('edit')}Edit</button>
                     <button type="button" class="btn" data-action="delete">${uiIcon('trash')}Delete</button>`
         : '<button type="button" class="btn btn-ghost" data-action="report">Report</button>'}
-                ${set.labels.length ? `<button type="button" class="btn btn-primary" data-action="add">${addText()}</button>` : ''}
+                ${set.labels.length ? `<button type="button" class="btn btn-primary" data-action="add"></button>
+                    <a class="btn btn-primary" href="#labels" data-go hidden>Go to your labels</a>` : ''}
             </div>
         </div>
-        <p class="hint community-hint" data-hint>Tap labels to add only some of them.</p>
+        <div class="row community-hint">
+            <p class="hint" data-hint></p>
+            <button type="button" class="btn" data-action="again" hidden>Add another copy</button>
+        </div>
         <div class="community-labels">${set.labels.map(tag => `
             <button type="button" class="community-label" data-action="pick" data-id="${escapeHtml(tag.id)}" aria-pressed="false">${_labelHtml(tag, set.icons)}</button>`).join('')}</div>`;
     _drawLabels(root, set.labels, set.icons);
+    const selected = () => picked.size ? set.labels.filter(tag => picked.has(tag.id)) : set.labels;
+    const add = root.querySelector('[data-action="add"]');
+    const go = root.querySelector('[data-go]');
+    const again = root.querySelector('[data-action="again"]');
+    let remaining = [];
+    function refresh() {
+        if (!add) return;
+        const have = new Set(state.tags.map(tag => _setCopies.get(tag)));
+        const labels = selected();
+        remaining = labels.filter(tag => !have.has(tag));
+        const already = labels.length - remaining.length;
+        add.hidden = !remaining.length;
+        add.textContent = already ? `Add ${plural(remaining.length, 'new label')}` : addText();
+        go.hidden = again.hidden = !add.hidden;
+        root.querySelector('[data-hint]').textContent = already
+            ? `${plural(already, 'label')} already added.`
+            : 'Tap labels to add only some of them.';
+    }
+    refresh();
     _openSet = {
         id,
         shared: { kind: 'sets', id, name: set.name, group: set.group },
+        refresh,
         pick(button) {
             if (!picked.delete(button.dataset.id)) picked.add(button.dataset.id);
             button.setAttribute('aria-pressed', String(picked.has(button.dataset.id)));
-            root.querySelector('[data-action="add"]').textContent = addText();
+            refresh();
         },
-        add() {
-            const labels = picked.size ? set.labels.filter(tag => picked.has(tag.id)) : set.labels;
-            if (!_addSetLabels(labels, set.icons)) return;
-            root.querySelector('[data-hint]').innerHTML = 'Added. <a href="#labels">Go to your labels</a>';
+        add(button) {
+            if (button.hidden || button.disabled) return;
+            if (!_addSetLabels(button === again ? selected() : remaining, set.icons)) return;
+            refresh();
+            go.focus({ preventScroll: true });
+            // A second tap can land on the repeat action as the header wraps.
+            again.disabled = true;
+            setTimeout(() => { again.disabled = false; }, 650);
         }
     };
 }
@@ -1002,6 +1041,7 @@ function _addSetLabels(labels, icons) {
         showNotice(error.message, 'error');
         return false;
     }
+    added.forEach((copy, index) => _setCopies.set(copy, labels[index]));
     offerUndo(`${plural(added.length, 'label')} added.`);
     return true;
 }
@@ -1023,13 +1063,15 @@ function _initSetsView() {
     const root = document.getElementById('setsView');
     registerView('sets', {
         show(argument) {
+            _openSet = null;
             _setsArgument = argument || '';
             _renderSetsView();
             if (!_communityLoadedAt) loadCommunity().then(() => { if (!_communityLoadedAt) _renderSetsView(); });
         },
-        hide() { _setsArgument = null; }
+        hide() { _setsArgument = null; _openSet = null; }
     });
     if (!root) return;
+    onStoreChange(kind => { if (kind === 'tags') _openSet?.refresh(); });
     onAction(root, {
         share: () => openPublishSet([]),
         retry: () => {
@@ -1046,7 +1088,8 @@ function _initSetsView() {
         edit: () => openSharedEdit(_openSet.shared),
         delete: () => _deleteShared(_openSet.shared),
         pick: button => _openSet.pick(button),
-        add: () => _openSet.add()
+        add: button => _openSet.add(button),
+        again: button => _openSet.add(button)
     });
     root.addEventListener('input', event => {
         if (!event.target.matches('[data-search]')) return;
@@ -1174,7 +1217,7 @@ function _storageSentence(storage) {
 }
 
 /** One-colour printers and cutters use only the ink, which the colours could hide here. */
-function _inkPictureHtml({ path, name, colors }) {
+function _inkPictureHtml({ path, name, colors = [] }) {
     return colors.length ? `<div class="community-ink"><p class="hint">In one colour</p>${_iconPictureHtml(path, `${name} in one colour`)}</div>` : '';
 }
 
@@ -1306,6 +1349,7 @@ function _focusReviewItem(card, move = true) {
 }
 
 async function _showReviewLabels(card, button) {
+    if (button.disabled) return;
     const host = card.querySelector('[data-labels]');
     button.disabled = true;
     try {
@@ -1314,10 +1358,18 @@ async function _showReviewLabels(card, button) {
         host.innerHTML = `${warning ? `<p class="is-error">${escapeHtml(warning)}</p>` : ''}
             <div class="community-labels" tabindex="0" role="group" aria-label="Labels of this set">${set.labels.map(tag => _reviewLabelHtml(tag, set.icons)).join('')}</div>
             <div class="community-inks">${[...set.icons.values()].map(_inkPictureHtml).join('')}</div>`;
-        _drawLabels(host, set.labels, set.icons);
+        _drawLabels(host, set.labels, set.icons, () => {
+            if (host.contains(button)) return;
+            button.textContent = 'A preview failed. Try again';
+            button.disabled = false;
+            host.append(button);
+        });
     } catch (error) {
+        // Keep approval behind a successful preview, even if drawing failed after
+        // the button was replaced. The submission is still available for retry.
+        host.replaceChildren(button);
         button.disabled = false;
-        showNotice(error.message, 'error');
+        showNotice(error instanceof _CommunityError ? error.message : 'The labels could not be shown. Try opening the set again.', 'error');
     }
 }
 

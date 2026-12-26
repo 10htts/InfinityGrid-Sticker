@@ -199,6 +199,7 @@ function duplicateTag(id) {
 /** Offer to take back the last saved change to the labels, and only that change. */
 function offerUndo(message) {
     const { from, to } = _lastTagsChange;
+    const backup = from.length < 10 && to.length >= 10 ? { label: 'Back up', run: openBackup } : null;
     showNotice(message, 'success', {
         label: 'Undo',
         run: () => {
@@ -210,7 +211,7 @@ function offerUndo(message) {
                 showNotice('Undone.', 'success');
             }
         }
-    });
+    }, backup);
 }
 
 function loadFromStorage() {

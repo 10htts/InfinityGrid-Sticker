@@ -23,12 +23,24 @@ function attachWordSuggestions(container, { getName, getGroup, getWords, addWord
     const status = container.querySelector('[role="status"]');
     let words = [];
     let busy = false;
+    let request = null;
 
     const ready = () => {
-        const named = Boolean(getName().trim());
+        const name = getName().trim();
+        if (request && (name !== request.name || getGroup() !== request.group)) {
+            request = null;
+            words = [];
+            status.textContent = '';
+            draw();
+        }
+        const named = Boolean(name);
+        // A change event can fire between pressing and releasing this button.
+        // Replacing its text during that click loses the click in WebKit.
+        const label = busy ? 'Thinking…' : 'Suggest words';
+        if (button.textContent !== label) button.textContent = label;
         button.disabled = busy || !named;
-        button.textContent = busy ? 'Thinking…' : 'Suggest words';
-        hint.textContent = named ? 'The name and group are sent to an AI service.' : 'Give it a name first.';
+        const message = named ? 'The name and group are sent to an AI service.' : 'Give it a name first.';
+        if (hint.textContent !== message) hint.textContent = message;
     };
     const draw = () => {
         const chip = (word, index) => `<button type="button" class="chip" data-suggest="${index}" aria-label="Add ${escapeHtml(word)}">${uiIcon('add')}${escapeHtml(word)}</button>`;
@@ -47,6 +59,8 @@ function attachWordSuggestions(container, { getName, getGroup, getWords, addWord
         if (busy) return;
         const name = getName().trim();
         if (!name) return;
+        const group = getGroup();
+        request = { name, group };
         busy = true;
         words = [];
         status.textContent = '';
@@ -54,7 +68,6 @@ function attachWordSuggestions(container, { getName, getGroup, getWords, addWord
         ready();
         let data = null, problem = '';
         try {
-            const group = getGroup();
             data = await _communityApi('/api/words', { method: 'POST', body: { name, ...(group && { group }), tags: getWords() } });
         } catch (error) {
             problem = _suggestionProblem(error);
@@ -63,7 +76,7 @@ function attachWordSuggestions(container, { getName, getGroup, getWords, addWord
         // The dialog was closed, or this answers a name that is no longer there.
         if (container.isConnected === false) return;
         ready();
-        if (getName().trim() !== name) return;
+        if (!request) return;
         const have = new Set(getWords());
         words = normalizeIconTags(Array.isArray(data?.words) ? data.words.slice(0, 12) : []).filter(word => !have.has(word));
         status.textContent = problem || (words.length ? '' : 'No new words this time.');
@@ -74,6 +87,8 @@ function attachWordSuggestions(container, { getName, getGroup, getWords, addWord
         const chosen = event.target.closest?.('[data-suggest]')?.dataset.suggest;
         if (chosen === undefined) return;
         if (chosen === 'ask') return ask();
+        ready();
+        if (!words.length) return;
         take(chosen === 'all' ? words : [words[Number(chosen)]]);
     });
     // The name is typed elsewhere in the same dialog.

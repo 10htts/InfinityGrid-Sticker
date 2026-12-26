@@ -219,3 +219,55 @@ test('list preview distinguishes copies from a literal suffix on the second line
     assert.equal(context.describeBulkCount(tags(' x2')), '3 labels');
     assert.equal(tags(' x2')[0].texts[1], 'Socket head x2');
 });
+
+test('spreadsheet headers are an explicit, reversible choice before expanding a row', () => {
+    const { context } = loadApp();
+    const table = '\r\n"Part"\tDescription\tQty\r\nM3x6\tSocket head\t2\r\nM3x8\tSocket head\t3';
+    assert.equal(context.bulkHeader(table).likely, true);
+    assert.equal(context.bulkHeader('M3x6\tSocket head\t2\nM3x8\tSocket head\t3').likely, false);
+    assert.equal(context.bulkHeader('Part\nName'), null);
+    assert.equal(context.bulkHeader('Part\tName'), null);
+    const preview = skipHeader => context.describeBulkCount(context.planBulkLabels(table, { skipHeader }).tags);
+    assert.equal(preview(true), '2 designs · 5 labels to print');
+    assert.equal(preview(false), '3 designs · 6 labels to print');
+});
+
+test('a named quantity column can be first, middle or last without treating ordinary numbers as copies', () => {
+    const { context } = loadApp();
+    const rows = (text, header = true) => plain(context.parseBulkText(text, header).map(row => [...row, row.copies ?? 1]));
+    assert.deepEqual(rows('Part\tQty\nM3x8\t3\nM3x10\t4'), [['M3x8', '', 3], ['M3x10', '', 4]]);
+    assert.deepEqual(rows('Quantity\tName\nx2\tNut\n\tBolt'), [['Nut', '', 2], ['Bolt', '', 1]]);
+    assert.deepEqual(rows('Part\tCount\tSize\nBearing\t3\t608'), [['Bearing', '608', 3]]);
+    assert.deepEqual(rows('Name\tCopies\n"M3x{6,8}\nSocket"\t4'), [['M3x6', 'Socket', 4], ['M3x8', 'Socket', 4]]);
+    assert.deepEqual(rows('Part\tDescription\tSize\nBearing\tSteel\t608'), [['Bearing', 'Steel 608', 1]]);
+    assert.deepEqual(rows('Part\tQty\nM3x8\t3', false), [['Part', 'Qty', 1], ['M3x8', '3', 1]]);
+    assert.throws(() => rows('Qty.\tPart\n100\tCap'), /Copies go from 1 to 99/);
+    assert.throws(() => rows('Qty\tPart\n1.5\tCap'), /whole number/);
+});
+
+test('increase copies keeps the saved identity and order, combines new repeats, and undoes in one step', () => {
+    const app = trayApp(['kept', 'part']);
+    const { context } = app;
+    const before = JSON.stringify(app.state.tags);
+    const { tags } = context.planBulkLabels('part | x3\nnew | x2\nnew\npart', { pickIcons: false });
+    const plan = context.bulkAdditions(tags, true);
+    assert.equal(plan.matches, 3);
+    assert.equal(JSON.stringify(app.state.tags), before);
+    assert.equal(context.addBulkLabels(tags, true), true);
+    assert.deepEqual(plain(app.state.tags.map(tag => [tag.name, tag.copies || 1])), [['new', 3], ['kept', 1], ['part', 5]]);
+    assert.equal(app.state.tags.at(-1).id, 'part');
+    app.notices.at(-1).action.run();
+    assert.equal(JSON.stringify(app.state.tags), before);
+});
+
+test('bulk matching protects different designs and never drops copies past the row limit', () => {
+    const { context } = loadApp();
+    const tag = context.normalizeTag({ size: 'custom', labelShape: 'plain', customWidth: 40, texts: ['Parts'] });
+    const another = changes => context.normalizeTag({ ...tag, id: null, ...changes });
+    for (const other of [{ customWidth: 39 }, { customHeight: 19 }, { backgroundColor: '#ff0000' },
+        { sections: [{ texts: ['B'] }] }, { iconSize: 85 }, { icons: [{ filename: 'x.svg' }] }]) {
+        assert.equal(context.bulkAdditions([tag, another(other)], true).matches, 0);
+    }
+    const result = context.bulkAdditions([another({ copies: 98 }), another({ copies: 4 })], true);
+    assert.deepEqual(plain(result.added.map(row => row.copies)), [99, 3]);
+});

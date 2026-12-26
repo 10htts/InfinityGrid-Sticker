@@ -85,6 +85,7 @@ html:has(.studio-dialog[open]) { overflow: hidden; }
 
 .studio-view { position: absolute; right: 0.9rem; bottom: 0.9rem; padding: 3px; border-radius: var(--r-m); background: var(--surface); box-shadow: var(--shadow-1); }
 .studio-view-buttons, .studio-nozzle { display: flex; align-items: center; justify-content: space-between; }
+.studio-view .icon-btn.studio-check { display: inline-flex; gap: 0.3rem; width: auto; padding-inline: 0.5rem; font-weight: 600; font-size: 0.87rem; }
 .studio-nozzle { gap: 0.4rem; padding: 3px 0.5rem 6px; color: var(--muted); font-size: 0.85rem; }
 .studio-nozzle[hidden] { display: none; }
 .studio-nozzle .segmented { flex: 1; }
@@ -100,7 +101,7 @@ html:has(.studio-dialog[open]) { overflow: hidden; }
     display: flex;
     align-items: center;
     gap: 0.75rem;
-    max-width: calc(100% - 20rem);
+    max-width: calc(100% - 25rem);
     padding: 0.4rem 0.45rem 0.4rem 0.95rem;
     border-radius: var(--r-m);
     background: var(--surface);
@@ -228,7 +229,7 @@ html:has(.studio-dialog[open]) { overflow: hidden; }
 @media (max-width: 720px) {
     .studio-dialog > .dialog-header { gap: 0.25rem; padding: 0.4rem 0.4rem 0.4rem 1rem; }
     .studio-dialog > .dialog-header h2 { font-size: 1.05rem; }
-    .studio-header-actions .btn { margin: 0 0.25rem; }
+    .studio-header-actions .btn { min-height: 44px; margin: 0 0.25rem; }
     .studio-dialog .icon-btn { width: 44px; height: 44px; }
 
     .studio-dialog > .dialog-body { grid-template: "work" minmax(0, 1fr) "tools" auto / minmax(0, 1fr); }
@@ -296,6 +297,8 @@ html:has(.studio-dialog[open]) { overflow: hidden; }
     .studio-view { top: 0.5rem; right: 0.5rem; bottom: auto; display: flex; flex-direction: column-reverse; align-items: flex-end; gap: 4px; padding: 0; background: none; box-shadow: none; }
     .studio-view-buttons, .studio-nozzle { padding: 3px; border-radius: var(--r-m); background: var(--surface); box-shadow: var(--shadow-1); }
     .studio-nozzle { padding-inline: 0.6rem; }
+    .studio-view .studio-check-size { display: none; }
+    .studio-nozzle .segmented button { min-height: 44px; min-width: 44px; }
     .studio-view [data-action="zoomIn"], .studio-view [data-action="zoomOut"] { display: none; }
     .studio-message { right: 0.6rem; bottom: calc(var(--sheet, 0px) + 0.6rem); left: 0.6rem; justify-content: space-between; max-width: none; }
     .is-covered .studio-message { display: none; }
@@ -311,6 +314,10 @@ html:has(.studio-dialog[open]) { overflow: hidden; }
     .studio-exact { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 
-@media (max-width: 350px) {
+@media (max-width: 389px) {
+    .studio-check .ui-icon { display: none; }
+}
+
+@media (max-width: 360px) {
     .studio-view [data-action="help"] { display: none; }
 }

@@ -44,12 +44,39 @@ function describeExportError(error) {
     return reason || 'The file could not be built. Try again, or choose fewer labels.';
 }
 
-/** How many filaments the labels need: one for every colour of plates, text and icons. */
+/** The colours used by the plates and their visible artwork. */
+function printPalette(tags, colours) {
+    return [...new Set(tags.flatMap(tag =>
+        [getPrintColors(tag).base, ...getLabelInkColors(tag, colours).map(color => color.toUpperCase())]))];
+}
+
 function countFilaments(tags, colours) {
-    return new Set(tags.flatMap(tag => {
-        const { base, content } = getPrintColors(tag);
-        return [base, content, ...(colours === 'two' ? [] : getLabelIconColors(tag).map(color => color.toUpperCase()))];
-    })).size;
+    return printPalette(tags, colours).length;
+}
+
+function isSolidOutput(output) {
+    return ['plate', '3mf', 'step'].includes(output);
+}
+
+/** Keep the actual footprint beside the download action even when Fit is off screen. */
+function describePrintSize(ready, { output, fit }) {
+    if (!ready.length || !isSolidOutput(output)) return '';
+    const sizes = new Set(ready.map(tag => describeFlatSize(tag, fit)));
+    const size = sizes.size === 1 ? sizes.values().next().value : `${sizes.size} sizes`;
+    return fit ? `Fit ${describeFit(fit)} mm · ${size}` : size;
+}
+
+/** Only settings used by the downloaded file become defaults. */
+function rememberPrintChoices(draft) {
+    const { output, style, fit, colours, bed, tape } = draft;
+    const settings = { output };
+    if (isSolidOutput(output)) Object.assign(settings, { style, fit, colours });
+    if (output === 'plate') {
+        settings.bed = bed;
+        if (!Object.hasOwn(PRINT_BEDS, bed)) writePrintMemory(PRINT_BED_KEY, bed);
+    }
+    if (output === 'png') settings.tape = tape;
+    updateSettings(settings);
 }
 
 function describeTape(tape) {
@@ -95,16 +122,25 @@ function writePrintMemory(key, value) {
     try { localStorage.setItem(key, value); } catch (error) { /* only a convenience */ }
 }
 
-async function downloadExportFiles(files, output) {
+async function downloadExportFiles(files, output, signal) {
+    stopIfAborted(signal);
     if (files.length === 1) return triggerBlobDownload(files[0].blob, files[0].filename);
     const zip = new JSZip();
     files.forEach(file => zip.file(file.filename, file.blob));
     // STEP and SVG are plain text; the others are compressed already.
     const compression = output === 'step' || output === 'svg' ? 'DEFLATE' : 'STORE';
-    triggerBlobDownload(await zip.generateAsync({ type: 'blob', compression }), `infinitygrid_${output === 'plate' ? 'plates' : 'labels'}.zip`);
+    const blob = await zip.generateAsync({ type: 'blob', compression });
+    stopIfAborted(signal);
+    triggerBlobDownload(blob, `infinitygrid_${output === 'plate' ? 'plates' : 'labels'}.zip`);
 }
 
 function openPrintScreen(tags, { single = false } = {}) {
+    const draft = getPrintSettings();
+    const originalTags = tags;
+    let onePalette = false;
+    let batch;
+    const pendingIcons = new Set();
+    let shownRisks;
     let plateIndex = 0;
     let job = null;
     let failedTag = null;
@@ -114,7 +150,6 @@ function openPrintScreen(tags, { single = false } = {}) {
 
     const total = tags.reduce((sum, tag) => sum + (tag.copies || 1), 0);
     const showTip = !single && total > PRINT_TIP_ABOVE && !readPrintMemory(PRINT_DONE_KEY) && !readPrintMemory(PRINT_TIP_KEY);
-    if (showTip) writePrintMemory(PRINT_TIP_KEY, '1');
 
     const dialog = openDialog({
         title: single ? 'Download label' : `Print ${plural(total, 'label')}`,
@@ -125,6 +160,7 @@ function openPrintScreen(tags, { single = false } = {}) {
                 <fieldset class="print-options"></fieldset>
             </div>`,
         footer: `
+            <span class="print-size hint" role="status"></span>
             <div class="print-status" role="status"></div>
             <button type="button" class="btn" data-action="cancel">Cancel</button>
             <button type="button" class="btn btn-primary btn-lg" data-action="download"></button>`
@@ -134,13 +170,25 @@ function openPrintScreen(tags, { single = false } = {}) {
     const checks = find('.print-checks');
     const options = find('.print-options');
     const status = find('.print-status');
+    const size = find('.print-size');
     const primary = find('[data-action="download"]');
     const cancel = find('[data-action="cancel"]');
 
     function choices() {
-        const saved = getPrintSettings();
-        const output = single && saved.output === 'plate' ? '3mf' : saved.output;
-        return { ...saved, output, bed: parseBed(saved.bed), bedKey: saved.bed };
+        const output = single && draft.output === 'plate' ? '3mf' : draft.output;
+        const colours = !isSolidOutput(output) ? 'all' : onePalette ? 'two' : draft.colours;
+        return { ...draft, output, colours, bed: parseBed(draft.bed), bedKey: draft.bed };
+    }
+
+    // A batch override affects this preview and export only. Never recolour the collection.
+    function prepareBatch(current) {
+        const result = sortPrintable(isSolidOutput(current.output) ? tags : originalTags, current);
+        const originals = result.ready;
+        if (onePalette && isSolidOutput(current.output) && result.ready.length) {
+            const { base, content } = getPrintColors(originals[0]);
+            result.ready = originals.map(tag => ({ ...tag, backgroundColor: base, contentColor: content }));
+        }
+        return { ...result, originals };
     }
 
     // ---------- Choices ----------
@@ -181,15 +229,20 @@ function openPrintScreen(tags, { single = false } = {}) {
     }
 
     /** Nothing at all for the usual two colours. */
-    function coloursHtml({ output, colours, bed, fit }) {
-        const { ready } = sortPrintable(tags, { output, bed, fit });
-        const all = countFilaments(ready, 'all'), two = countFilaments(ready, 'two');
-        if (all <= 2) return '';
-        const count = colours === 'two' ? two : all;
+    function coloursHtml(current) {
+        const { output, colours } = current;
+        const { originals, ready } = batch;
+        if (!ready.length) return '';
+        const mixed = countFilaments(originals, 'two') > 2;
+        const colouredIcons = originals.some(tag => getLabelIconColors(tag).length);
+        if (!mixed && !colouredIcons && !onePalette) return '';
+        const palette = printPalette(ready, colours);
+        const count = palette.length;
         return `<div class="field"><span class="field-label">Colours</span>
-            ${two < all ? segmented('Colours', 'colours', [['all', 'All colours'], ['two', 'Two colours']], colours) : ''}
-            <p class="hint">Uses ${count} colours${output === 'step' ? '' : `, so ${count} filaments`}.
-                ${two < all && colours === 'two' ? 'Icons get the colour of the text.' : ''}</p>
+            ${!onePalette && colouredIcons ? segmented('Colours', 'colours', [['all', 'All colours'], ['two', 'Match icons to text']], colours) : ''}
+            ${mixed || onePalette ? `<label class="check"><input type="checkbox" data-action="palette" ${onePalette ? 'checked' : ''}> Use the first label’s two colours for all</label>` : ''}
+            <p class="hint print-palette">${palette.map(color => `<span style="background:${color}" title="${color}"></span>`).join('')}
+                ${plural(count, output === 'step' ? 'colour' : 'filament')} in total</p>
         </div>`;
     }
 
@@ -223,14 +276,15 @@ function openPrintScreen(tags, { single = false } = {}) {
     function renderChoices() {
         const current = choices();
         const { output } = current;
-        const solid = ['plate', '3mf', 'step'].includes(output);
+        const solid = isSolidOutput(output);
         const focused = options.contains(document.activeElement) ? { ...document.activeElement.dataset } : null;
         options.innerHTML = `
             ${choiceHtml(current)}
             ${output === 'step' || output === 'svg' ? cadHtml(current) : ''}
             ${output === 'plate' ? bedHtml(current) : ''}
-            ${solid ? surfaceHtml(current) + coloursHtml(current) + fitHtml(current) : ''}
+            ${solid ? surfaceHtml(current) + '<div data-palette></div>' + fitHtml(current) : ''}
             ${output === 'png' ? tapeHtml(current) : ''}`;
+        if (solid) renderPalette(current);
         if (focused?.action) {
             const value = focused.value === undefined ? '' : `[data-value="${focused.value}"]`;
             options.querySelector(`[data-action="${focused.action}"]${value}`)?.focus();
@@ -285,20 +339,56 @@ function openPrintScreen(tags, { single = false } = {}) {
 
     function renderPreview() {
         const current = choices();
-        const { ready } = sortPrintable(tags, current);
+        const { ready } = batch;
         previewRun++;
         if (!ready.length) preview.innerHTML = '';
         else preview.innerHTML = current.output === 'plate' ? plateHtml(current, ready) : sheetHtml(ready, current.output);
-        hydratePreviews(preview, ready);
+        hydratePreviews(preview, ready, current.colours === 'two');
         if (current.output === 'png') drawDots(ready, current.tape);
+    }
+
+    function renderPalette(current) {
+        const field = options.querySelector('[data-palette]');
+        const html = coloursHtml(current);
+        field.hidden = !html;
+        field.innerHTML = html;
+    }
+
+    function refreshChecks() {
+        const current = choices();
+        if (closed || !isSolidOutput(current.output)) return;
+        // A shared icon may arrive while the user is typing a custom bed size.
+        renderPalette(current);
+        renderChecks();
+        renderButtons();
+    }
+
+    function nozzleHtml(ready, current) {
+        pendingIcons.clear();
+        shownRisks = new Set();
+        if (!isSolidOutput(current.output)) return '';
+        const risks = [];
+        for (const tag of ready) {
+            const risk = getNozzleWarning(tag, current.colours, refreshChecks, pendingIcons);
+            if (!risk) continue;
+            shownRisks.add(`${tag.id}/${risk.section}/${risk.index}`);
+            const action = risk.canEnlarge
+                ? `<button type="button" class="btn btn-sm" data-action="enlarge" data-value="${tag.id}" data-section="${risk.section}">Enlarge icon for this print</button>`
+                : 'Try a larger label or thicken the drawing in Studio.';
+            risks.push(`<li>${single ? '' : `<strong>${escapeHtml(tag.name)}</strong> `}${escapeHtml(risk.message)} ${action}</li>`);
+        }
+        const enlarged = tags !== originalTags ? `<p class="hint">Icons enlarged for this print only.
+            <button type="button" class="btn btn-sm" data-action="restoreIcons">Undo enlargement</button></p>` : '';
+        return enlarged + (risks.length ? `<details class="print-problem print-nozzle" ${risks.length === 1 ? 'open' : ''}>
+            <summary>${plural(risks.length, 'label')} with thin icon details</summary><ul>${risks.join('')}</ul></details>` : '');
     }
 
     function renderChecks() {
         const current = choices();
-        const { ready, empty, tooBig } = sortPrintable(tags, current);
+        const { ready, empty, tooBig } = batch;
         const leftOut = (list, reason) => (list.length
             ? `<div class="print-problem"><p>${reason}</p><ul>${list.map(tag => `<li>${escapeHtml(tag.name)}</li>`).join('')}</ul></div>` : '');
-        const warnings = ready.map(tag => ({ tag, sentences: getPrintWarnings(tag) })).filter(entry => entry.sentences.length);
+        const warnings = ready.map(tag => ({ tag, sentences: getPrintWarnings(tag, current.colours) })).filter(entry => entry.sentences.length);
         const warned = ({ tag, sentences }) => (single
             ? `<li class="meta">${escapeHtml(sentences.join(' '))}</li>`
             : `<li><button type="button" data-action="edit" data-value="${escapeHtml(tag.id)}" title="${escapeHtml(sentences.join(' '))}">
@@ -309,21 +399,25 @@ function openPrintScreen(tags, { single = false } = {}) {
             ${ready.length ? '' : '<p class="print-problem">There is nothing to download yet. Add text or an icon to a label, or choose a bigger bed.</p>'}
             ${leftOut(empty, 'Left out because they are empty:')}
             ${leftOut(tooBig, 'Left out because they are larger than this bed:')}
+            ${nozzleHtml(ready, current)}
             ${warnings.length ? `<details class="print-warnings"><summary>${describeWarnings(warnings)}</summary>
                 <ul>${warnings.map(warned).join('')}</ul></details>` : ''}`;
-        hydratePreviews(checks, ready);
+        hydratePreviews(checks, ready, current.colours === 'two');
     }
 
     // ---------- Status and buttons ----------
     function renderButtons() {
         const current = choices();
-        const { ready, empty, tooBig } = sortPrintable(tags, current);
+        const { ready, empty, tooBig } = batch;
         const count = current.output === 'plate' && ready.length ? packPlates(ready, current.bed, { fit: current.fit }).length : ready.length;
         const finished = status.classList.contains('is-success');
         primary.hidden = Boolean(controller) || finished || !ready.length || Boolean(status.querySelector('[data-action="retry"]'));
         primary.textContent = describeDownload(current.output, count, empty.length + tooBig.length);
+        size.textContent = primary.hidden ? '' : describePrintSize(ready, current);
+        size.classList.toggle('is-adjusted', Boolean(current.fit));
         cancel.textContent = finished ? 'Close' : 'Cancel';
         options.disabled = Boolean(controller);
+        for (const button of checks.querySelectorAll('button')) button.disabled = Boolean(controller);
     }
 
     /** `share`, from 0 to 1, is how much of the work is done. */
@@ -337,6 +431,7 @@ function openPrintScreen(tags, { single = false } = {}) {
     /** After a change of mind: whatever was built no longer matches. */
     function render() {
         job = null;
+        batch = prepareBatch(choices());
         setStatus('');
         renderChoices();
         renderPreview();
@@ -345,7 +440,7 @@ function openPrintScreen(tags, { single = false } = {}) {
     }
 
     function change(settings) {
-        updateSettings(settings);
+        Object.assign(draft, settings);
         render();
     }
 
@@ -376,13 +471,28 @@ function openPrintScreen(tags, { single = false } = {}) {
 
     function download() {
         const current = choices();
-        job ||= createExportJob(sortPrintable(tags, current).ready, current);
+        job ||= createExportJob(batch.ready, current);
         const running = job;
         build(async signal => {
+            if (pendingIcons.size) {
+                const seen = shownRisks;
+                setStatus('Checking shared icons…', { busy: true });
+                // A catalogue update during startup can replace the pending requests.
+                // Let the normal export error offer retry or skip for missing art.
+                while (pendingIcons.size) {
+                    const waiting = [...pendingIcons];
+                    await untilAborted(Promise.allSettled(waiting), signal);
+                    waiting.forEach(request => pendingIcons.delete(request));
+                }
+                if ([...shownRisks].some(key => !seen.has(key))) {
+                    return setStatus('Check the thin icon details before downloading.');
+                }
+            }
             const files = await running.run({ signal, onProgress: (message, share) => setStatus(message, { busy: true, share }) });
             if (closed) return;
             if (!files.length) return setStatus('There is nothing left to download.');
-            await downloadExportFiles(files, current.output);
+            await downloadExportFiles(files, current.output, signal);
+            rememberPrintChoices(draft);
             succeed(`Downloaded. ${describeNextStep(current.output, files.length)}`, [['again', 'Download again']]);
         }, error => {
             failedTag = error.tag;
@@ -408,7 +518,8 @@ function openPrintScreen(tags, { single = false } = {}) {
             setStatus('Building the fit test', { busy: true });
             const file = await exportFitTest({ shape: mostCommonShape(tags), style, colors, bed: bed || PRINT_BEDS['256x256'], signal });
             if (closed) return;
-            await downloadExportFiles([file], 'plate');
+            await downloadExportFiles([file], 'plate', signal);
+            if (showTip) writePrintMemory(PRINT_TIP_KEY, '1');
             succeed('Downloaded. Print it, try the five labels in your bin, then pick the number of the best one under Fit.');
         }, error => setStatus(describeExportError(error), { tone: 'is-error' }));
     }
@@ -420,14 +531,13 @@ function openPrintScreen(tags, { single = false } = {}) {
             setStatus(`Enter a bed size from ${CUSTOM_BED.min} to ${CUSTOM_BED.max} mm.`, { tone: 'is-error' });
             return;
         }
-        writePrintMemory(PRINT_BED_KEY, value);
         change({ bed: value });
     }
 
     onAction(dialog.element, {
         output: button => {
             const { value } = button.dataset;
-            const saved = getPrintSettings().output;
+            const saved = draft.output;
             if (value === 'cad') change({ output: saved === 'svg' ? 'svg' : 'step' });
             // One label's print file is what the plate is for many: keep that choice.
             else change({ output: single && value === '3mf' ? 'plate' : value });
@@ -435,6 +545,17 @@ function openPrintScreen(tags, { single = false } = {}) {
         format: button => change({ output: button.dataset.value }),
         style: button => change({ style: button.dataset.value }),
         colours: button => change({ colours: button.dataset.value }),
+        enlarge: button => {
+            const { value, section } = button.dataset;
+            tags = tags.map(tag => tag.id === value ? withLabelCell(tag, Number(section), { iconSize: 100 }) : tag);
+            render();
+            checks.querySelector('[data-action="restoreIcons"]')?.focus();
+        },
+        restoreIcons: () => {
+            tags = originalTags;
+            render();
+            checks.querySelector('[data-action="enlarge"]')?.focus();
+        },
         fit: button => change({ fit: Number(button.dataset.value) }),
         tape: button => change({ tape: button.dataset.value }),
         plate: button => {
@@ -458,6 +579,7 @@ function openPrintScreen(tags, { single = false } = {}) {
         cancel: () => (controller ? controller.abort() : dialog.close())
     });
     onAction(dialog.element, {
+        palette: input => { onePalette = input.checked; render(); },
         bed: select => {
             const remembered = readPrintMemory(PRINT_BED_KEY);
             const other = parseBed(remembered) ? remembered : '200x200';

@@ -831,10 +831,10 @@ function squaredDistances(source, w, h) {
  * needs an empty border of at least `minWidth`. Returns `marks` (1 thin ink,
  * 2 narrow gap) and `spots`: [{ gap, width, x, y }], one per place.
  */
-function findThinDetails(ink, w, h, minWidth) {
+function findThinDetails(ink, w, h, minWidth, { gaps = true } = {}) {
     const marks = new Uint8Array(w * h), spots = [];
     const radius = minWidth / 2;
-    for (const gap of [false, true]) {
+    for (const gap of gaps ? [false, true] : [false]) {
         const inside = gap ? ink.map(value => 1 - value) : ink;
         const depth = squaredDistances(inside.map(value => 1 - value), w, h);
         // Everything a disc of the smallest width can reach is wide enough.
@@ -865,6 +865,18 @@ function findThinDetails(ink, w, h, minWidth) {
         }
     }
     return { marks, spots };
+}
+
+/** Check gaps in the whole drawing, then each filament by itself. The ink
+ *  buffer starts as the whole silhouette and ends as the label-colour part. */
+function hasThinFilaments(ink, colors, size, width) {
+    const thin = (field, gaps) => findThinDetails(field, size, size, width, { gaps }).spots.length > 0;
+    if (thin(ink, true)) return true;
+    for (const color of colors) {
+        if (thin(color, false)) return true;
+        for (let i = 0; i < ink.length; i++) if (color[i]) ink[i] = 0;
+    }
+    return colors.length > 0 && thin(ink, false);
 }
 
 // ============================================

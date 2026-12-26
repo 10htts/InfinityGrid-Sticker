@@ -3,8 +3,8 @@
 Make labels for your Gridfinity bins: type on the label, pick or draw an icon, and
 download a print plate in two or more colors. Free, no accounts, works on a phone.
 
-Everything is made in the visitor's browser: labels, pictures, 3MF and STEP files. The server
-only hands out the page and keeps what people share, so it runs on a very small computer.
+Your browser makes the labels, pictures, 3MF and STEP files. The server delivers the site,
+stores shared items and synced collections, and handles optional word suggestions.
 
 ## What it does
 
@@ -18,22 +18,32 @@ only hands out the page and keeps what people share, so it runs on a very small 
   (also used for SVG and tape) is 1 mm smaller in each dimension. Existing labels keep their
   physical size. For example, an older 40 × 12 mm face shows as a 41 × 13 mm plate.
 - Up to four compartments on one label, for divided bins.
-- **Screw labels**: the screw is drawn at its real size, metric or inch, many lengths at once.
+- **Screw labels** support metric and inch sizes and many lengths at once. After you choose
+  **Draw this**, typing a new size updates the screw drawing. The label shows when a screw
+  has to scale down to fit. Picking a different icon stops automatic updates.
 - **Add from a list**: one label per line, patterns such as `M3x{6,8,10} | Socket head`,
   or columns pasted from a spreadsheet. Put copies in their own field, for example
   `M3x{6,8,10} | Socket head | x2` makes three designs and prints six labels.
+  For spreadsheet pastes, check the first-row setting and the print count before adding.
+  Choose **Increase copies for matches** to combine repeated designs. Undo reverses the batch.
 
 **Icons**
 - Search the library by any word people use for a part, and add your own search words.
 - Draw icons in the studio with shapes and a pen, in up to four colors, or import an SVG, PNG
   or JPG and edit it.
-- See how a 0.2, 0.4, 0.6 or 0.8 mm nozzle would print it while you draw, and which parts are too thin.
+- Choose a 0.2, 0.4, 0.6 or 0.8 mm nozzle in the studio. The workbench and 3D download
+  check Studio icons again at their size on the label, including individual color areas.
+  The check is an estimate. Always look at the sliced layers.
 - Share an icon with everyone. The owner of the site approves it first.
 
 **Printing**
 - Print plates laid out on your bed with copies per label, or one file per label.
 - `3MF` with the colors already assigned, `STEP`, `SVG` outlines, and `PNG` for label printers.
-- A fit setting, and a small fit test to find the right one for your printer.
+- Check the outside dimensions beside Download. Cancel discards changes to the print settings.
+  Downloading a fit test lets you try five fits without changing your default.
+- **Match icons to text** reduces the number of filaments. Labels with different backgrounds
+  can still need more than two. You can use the first label’s colors across the whole batch.
+  This batch option and **Enlarge icon for this print** leave saved designs alone.
 
 In PrusaSlicer, choose a printer profile with the filaments you need. When asked, load each
 label as a single object with multiple parts. Assign different filaments to Base and Content.

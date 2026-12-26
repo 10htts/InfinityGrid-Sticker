@@ -133,8 +133,8 @@ function getIconDisplayName(icon) {
 
 /** The colours of an icon besides the label's own, as #rrggbb. */
 function getIconColors(filename) {
-    const own = findMyIcon(filename);
-    if (own) return (own.colors || []).map(({ color }) => color);
+    const drawing = getLoadedDrawing(filename);
+    if (drawing) return (drawing.colors || []).map(({ color }) => color);
     return COMMUNITY_ICONS.find(icon => icon.filename === filename)?.colors || [];
 }
 
@@ -566,7 +566,14 @@ function createIconPicker(container, { onPick, onRemove }) {
     let drawn = null;
 
     const pick = filename => { _iconsRemember(filename); onPick(filename); };
-    const draw = () => openStudio({ onSaved: pick });
+    const draw = () => openStudio({
+        suggestedName: view.query,
+        onSaved: filename => {
+            input.value = view.query = '';
+            view.group = 'all';
+            pick(filename);
+        }
+    });
     const drawItem = item => {
         if (item.heading) return `<h3 class="icon-grid-full icon-grid-heading">${escapeHtml(item.heading)}</h3>`;
         if (item.noMatch) return _iconsNoMatchHtml(view.query);
@@ -706,6 +713,17 @@ function _iconsRenderScreen() {
     _iconsScreen.place = place;
 }
 
+/** A previous search or group must not hide the drawing just saved. */
+function revealSavedIcon(filename) {
+    if (!_iconsScreen.visible) return;
+    const { element } = _iconsScreen;
+    element.querySelector('input').value = _iconsScreen.query = '';
+    _iconsScreen.source = '';
+    _iconsScreen.group = 'all';
+    _iconsRenderScreen();
+    element.querySelector(`[data-icon="${filename}"]`)?.focus();
+}
+
 function _iconsBuildScreen(element) {
     element.innerHTML = `
         <div class="view-header">
@@ -731,7 +749,7 @@ function _iconsBuildScreen(element) {
     grid.addEventListener('keydown', event => _iconsArrowKeys(grid, event));
     onAction(element, {
         pick: tile => openIconDetails(tile.dataset.icon),
-        draw: () => openStudio(),
+        draw: () => openStudio({ suggestedName: grid.querySelector('.empty') ? _iconsScreen.query : '' }),
         clear: () => {
             input.value = _iconsScreen.query = '';
             _iconsScreen.group = 'all';

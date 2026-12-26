@@ -68,13 +68,14 @@ function _studioIcon(name) {
  * here is edited, any other is copied. onSaved(filename) runs after saving.
  * `draft` is one of _studioDrafts() to go on with.
  */
-function openStudio({ icon = null, onSaved = null, draft = null } = {}) {
+function openStudio({ icon = null, onSaved = null, draft = null, suggestedName = '' } = {}) {
     if (_studio) return;
     const byKeyboard = Boolean(document.activeElement?.matches(':focus-visible'));
     const own = icon ? findMyIcon(icon) : null;
     const ownShapes = normalizeStudioShapes(own?.shapes);
     const drawing = draft?.drawing || { shapes: ownShapes, imports: {} };
     const details = draft ? _studioDraftDetails(draft.details) : _studioDetailsOf(icon, own, ownShapes.length > 0);
+    if (!icon && !draft) details.name = cutText(suggestedName.trim(), 60);
 
     const dialog = openDialog({
         title: details.filename ? `Edit “${details.name}”` : 'Draw an icon',
@@ -146,7 +147,10 @@ function _studioLayoutHtml() {
                     <span>mm</span>
                 </div>
                 <div class="studio-view-buttons" role="group" aria-label="View">
-                    ${view('nozzleLines', 'nozzle', 'Show how it prints (N)')}
+                    <button type="button" class="icon-btn studio-check" data-action="nozzleLines"
+                        title="Show how it prints (N)" aria-label="Check how it prints with the selected nozzle (N)">
+                        ${_studioIcon('nozzle')} Check <span class="studio-check-size"></span>
+                    </button>
                     ${view('snap', 'magnet', 'Snap to lines and shapes')}
                     ${view('zoomOut', 'minus', 'Zoom out')}
                     ${view('zoomIn', 'add', 'Zoom in')}
@@ -1641,6 +1645,7 @@ function _studioRefresh() {
     find('[data-action="save"]').disabled = !drawing.shapes.length;
     find('[data-action="snap"]').setAttribute('aria-pressed', String(snap));
     find('[data-action="nozzleLines"]').setAttribute('aria-pressed', String(state.settings.nozzleLines));
+    find('.studio-check-size').textContent = `${_studioNozzle()} mm`;
     find('.studio-nozzle').hidden = !state.settings.nozzleLines;
     dialog.element.querySelectorAll('[data-nozzle]').forEach(button => button.setAttribute('aria-pressed', String(Number(button.dataset.nozzle) === _studioNozzle())));
     dialog.element.querySelectorAll('[data-tool]').forEach(button => button.setAttribute('aria-pressed', String(button.dataset.tool === tool)));
@@ -1882,7 +1887,7 @@ function _studioExactHtml(shape) {
     return `<details data-name="exact"><summary>Exact size and position</summary><div class="studio-exact">
         ${field('w', 'Width', shape.w)}${field('h', 'Height', shape.h)}${field('rotation', 'Angle', shape.rotation)}
         ${field('x', 'Across', shape.x)}${field('y', 'Down', shape.y)}</div>
-        <p class="hint">The canvas is 100 wide and 100 high, and prints ${(100 * STUDIO_MM_PER_UNIT).toFixed(1)} mm high.</p></details>`;
+        <p class="hint">The canvas is 100 wide and 100 high. The sample uses a ${(100 * STUDIO_MM_PER_UNIT).toFixed(1)} mm icon. Your label may fit it at a different size.</p></details>`;
 }
 
 /** Every shape from front to back, for the keyboard and for shapes that are hard to reach. */
@@ -2286,6 +2291,97 @@ function _studioShowHelp() {
 // ============================================
 // PRINT CHECK
 // ============================================
+// A Studio drawing occupies a 100 × 100 square. The workbench may fit that
+// square into a much smaller slot than the example label shown in Studio.
+const _nozzleResults = new WeakMap();
+const _nozzleShared = new WeakMap();
+
+/** Palette reads must not start another request, especially after a failed preview. */
+function getLoadedDrawing(filename) {
+    if (!COMMUNITY_ICON_FILENAME.test(filename)) return findMyIcon(filename);
+    return _nozzleShared.get(_iconSourceCache.get(buildIconUrl(filename)))?.drawing;
+}
+
+/** Shared drawings arrive with the preview. Recheck once their outlines are available. */
+function _nozzleDrawing(filename, onReady, pending) {
+    if (!COMMUNITY_ICON_FILENAME.test(filename)) return findMyIcon(filename);
+    const source = getIconSource(filename);
+    let entry = _nozzleShared.get(source);
+    if (!entry) {
+        entry = { waiting: new Set(), drawing: null };
+        _nozzleShared.set(source, entry);
+        source.then(text => {
+            const svg = new DOMParser().parseFromString(text, 'image/svg+xml');
+            const path = svg.querySelector('path')?.getAttribute('d');
+            if (!isValidIconPath(path)) return;
+            const colors = [...svg.querySelectorAll('path[data-color]')].map(area =>
+                ({ color: area.getAttribute('data-color'), path: area.getAttribute('d') }));
+            entry.drawing = { path, colors: normalizeIconColors(colors) };
+            for (const refresh of entry.waiting) refresh();
+        }, () => { /* The preview and export already handle missing icons. */ })
+            .finally(() => { entry.waiting = null; });
+    }
+    if (!entry.drawing && entry.waiting) {
+        if (onReady) entry.waiting.add(onReady);
+        pending?.add(source);
+    }
+    return entry.drawing;
+}
+
+/** Check the silhouette and gaps, then the separate islands of each filament. */
+function _nozzleRisk(drawing, side, nozzle, areas) {
+    if (side <= nozzle) return true;
+    // Aim for five samples across a nozzle, with bounds for small symbols
+    // and very tall custom labels. Larger buffers slow down the size slider.
+    const pixels = Math.max(128, Math.min(320, Math.ceil(5 * side / nozzle)));
+    const width = pixels * nozzle / side;
+    const border = Math.ceil(width) + 2;
+    const size = pixels + 2 * border;
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = size;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    ctx.setTransform(pixels / 100, 0, 0, pixels / 100, border, border);
+    const mask = path => {
+        ctx.clearRect(0, 0, 100, 100);
+        ctx.fill(new Path2D(path), 'evenodd');
+        const { data } = ctx.getImageData(0, 0, size, size);
+        const ink = new Uint8Array(size * size);
+        for (let i = 0; i < ink.length; i++) ink[i] = data[i * 4 + 3] > 127 ? 1 : 0;
+        return ink;
+    };
+    return hasThinFilaments(mask(drawing.path), areas.map(area => mask(area.path)), size, width);
+}
+
+/** First risky visible Studio icon, at its actual printed size. No saved label is changed. */
+function getNozzleWarning(tag, colours = state.settings.colours, onReady, pending) {
+    if (typeof Path2D !== 'function') return null;
+    const cells = getCells(tag), nozzle = _studioNozzle();
+    const { content } = getPrintColors(tag);
+    for (const { type, section, index, w, h } of layoutLabel(tag)) {
+        const cell = cells[section];
+        const icon = type === 'icon' && cell.icons[index];
+        if (!icon) continue;
+        const drawing = _nozzleDrawing(icon.filename, onReady, pending);
+        if (!drawing) continue;
+        const areas = colours === 'two' ? [] : (drawing.colors || []).filter(area => area.color.toUpperCase() !== content);
+        const side = Math.min(w, h);
+        // Icons in the store are replaced on edit. Repeated labels and typing
+        // into an unchanged layout reuse the check without retaining any pixels.
+        const key = [side, nozzle, ...areas.map(area => area.color)].join('/');
+        if (!_nozzleResults.has(drawing)) _nozzleResults.set(drawing, new Map());
+        const results = _nozzleResults.get(drawing);
+        if (!results.has(key)) results.set(key, _nozzleRisk(drawing, side, nozzle, areas));
+        if (results.get(key)) {
+            const where = cells.length > 1 ? ` in compartment ${section + 1}` : '';
+            return {
+                section, index, nozzle, canEnlarge: cell.iconSize < 100,
+                message: `At this size, icon details${where} may not print with a ${nozzle} mm nozzle.`
+            };
+        }
+    }
+    return null;
+}
+
 function _studioCheckSoon() {
     clearTimeout(_studio.checkTimer);
     _studio.checkTimer = setTimeout(_studioCheck, 250);
@@ -2331,7 +2427,7 @@ function _studioRenderMessage() {
         text = thin && gaps ? `The marked lines and gaps are narrower than ${_studioNozzle()} mm and may not print.`
             : thin ? `The marked lines are thinner than ${_studioNozzle()} mm and may not print.`
                 : `The marked gaps are narrower than ${_studioNozzle()} mm and may close up.`;
-    } else if (isFine) text = `The outer line of a ${_studioNozzle()} mm nozzle. Faded parts will not print.`;
+    } else if (isFine) text = `At ${(100 * STUDIO_MM_PER_UNIT).toFixed(1)} mm, a ${_studioNozzle()} mm nozzle may miss faded parts.`;
     const html = text ? `<span${isFine ? ' class="is-fine"' : ''}>${text}</span>${thin && !busy ? '<button type="button" class="btn btn-sm" data-action="thicken">Thicken</button>' : ''}` : '';
     // Unchanged messages are left alone, so they are not read out again.
     if (message.dataset.text === html) return;
@@ -2485,10 +2581,14 @@ function _studioSave({ path, colors }, use) {
     dialog.close();
     onSaved?.(filename);
     if (use) useIcon(filename);
+    // Let the caller close the Save dialog first so the library can take focus.
+    else if (!onSaved && !previous) dialog.closed.then(() => revealSavedIcon(filename));
     const message = `“${findMyIcon(filename).name}” saved${uses ? `, also on ${plural(uses, 'label')}` : ''}.`
         + (simplified ? ' It is very detailed, so it was simplified.' : '');
     const share = ['open', 'review'].includes(getCommunity()?.mode) ? { label: 'Share it', run: () => openPublishIcon(filename) } : null;
-    showNotice(message, 'success', previous ? { label: 'Undo', run: () => _studioUndoSave(filename, before, after) } : share);
+    const apply = !previous && !onSaved && !use ? { label: 'Use on a label', run: () => useIcon(filename) } : null;
+    const undo = previous ? { label: 'Undo', run: () => _studioUndoSave(filename, before, after) } : null;
+    showNotice(message, 'success', undo || apply || share, apply && share);
     return true;
 }
 
